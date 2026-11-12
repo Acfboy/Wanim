@@ -133,6 +133,9 @@ other:
 Other features:
 
 - `set_storyboard([[blueprint, construct], ...])` gives multi-step stories.
+- In slides mode, `self.next_slide()` splits the current `blueprint()` or
+  `construct()` into another page without a helper method; the scene is not
+  rebuilt, so objects and state built before the break stay alive.
 - The embedder chooses pacing: `<wanim-scene mode="slides">` pauses after
   every segment for lecture-style material, while `mode="two-view"` loops the
   animation and lets readers double-click into the live controls.

@@ -10,11 +10,15 @@
  *    other phase plays and continues on its own;
  *  - with `slides_mode` every phase pauses, and the previous-page /
  *    replay-page controls stay available *while an animation plays*: pressing
- *    next skips the rest of the current segment, pressing replay restarts it;
- *  - "previous" replays the previous segment from its start (a blueprint is
+ *    next skips the rest of the current page, pressing replay restarts it;
+ *  - a phase may call `self.next_slide()` to split itself into several pages.
+ *    The code before the call is one page and the code after it is the next
+ *    page; the scene is not rebuilt between them.  A break before the target
+ *    page of a rewind is fast-forwarded exactly like a skipped phase;
+ *  - "previous" replays the previous page from its start (a blueprint is
  *    rebuilt with the user's remembered inputs, a construct plays again);
- *  - "replay" re-runs the current segment: a blueprint is rebuilt (clearing
- *    the user's input) and a construct replays its animation;
+ *  - "replay" re-runs the current page: a blueprint is rebuilt (clearing the
+ *    user's input) and a construct replays its animation;
  *  - "restart" (driven from JS only) rebuilds the whole presentation;
  *  - the run never finishes through "next": on the last page (a trailing
  *    blueprint in any mode, or the final page of a slides-mode run) "next" is
@@ -28,10 +32,10 @@
  * A presentation owns its pacing: scenes get their scheduler attached
  * explicitly, so two presentations on one page never interfere.
  *
- * Segments are always *executed* to be reached: moving forward runs the next
+ * Pages are always *executed* to be reached: moving forward runs the next
  * phase on the live state; moving backwards rebuilds the scene from its start
- * and fast-forwards earlier phases (computed without drawing or waiting), then
- * plays the target segment normally.  A page is therefore always replayed
+ * and fast-forwards earlier pages (computed without drawing or waiting), then
+ * plays the target page normally.  A page is therefore always replayed
  * from its beginning when navigated to, never frozen at its end.
  */
 import type { Scene } from "../scene/scene.js";
@@ -50,6 +54,37 @@ export interface PresentationPhase {
 
 /** What a paused page can ask the presentation to do next. */
 export type PresentationAction = "next" | "previous" | "replay" | "restart" | "abort";
+
+/**
+ * How one phase execution should treat its `self.next_slide()` calls.
+ *
+ * The player sets this around every phase.  A break with an index below
+ * `pauseFrom` belongs to a page the player is fast-forwarding (or skipping to
+ * reach the next one), so it returns immediately; a break at or after
+ * `pauseFrom` suspends the phase until the player resumes navigation.
+ */
+export interface SlidePhasePolicy {
+  /** Index of the first break that pauses; earlier breaks continue. */
+  pauseFrom: number;
+  /**
+   * Called synchronously for every break, before the pause decision.  The
+   * player uses it to restore the ended page's controls and to switch drawing
+   * back on when a fast-forward reaches the target page.
+   */
+  onBreak?: (index: number) => void;
+}
+
+/**
+ * Thrown into a suspended phase to unwind it when the player leaves the page
+ * (previous/replay/restart/abort).  The player swallows it; scene code should
+ * never see it.
+ */
+export class SlideCancelledError extends Error {
+  constructor() {
+    super("slide phase cancelled");
+    this.name = "SlideCancelledError";
+  }
+}
 
 /**
  * Accessible names (tooltips / aria-labels) for the navigation controls.  The
@@ -91,7 +126,7 @@ export interface PresentationState {
 
 /**
  * Wraps the run's scheduler so the player can cancel a single phase (skip or
- * restart the segment being played) without cancelling the whole run.  A run
+ * restart the page being played) without cancelling the whole run.  A run
  * abort through the base scheduler still propagates.
  */
 class PhaseScheduler implements RenderScheduler {
@@ -132,6 +167,13 @@ interface InteractiveSceneLike {
   presentation_reset(): void;
   presentation_control_values(): unknown[];
   presentation_set_control_values(values: unknown[]): void;
+  presentation_begin_phase(policy: SlidePhasePolicy): void;
+  presentation_end_phase(): void;
+  presentation_slide_break(): Promise<void>;
+  presentation_slide_pending(): boolean;
+  presentation_resume_slide(): void;
+  presentation_cancel_slide(): void;
+  presentation_phase_breaks(): number;
   attach_host(host: InteractiveHost): void;
   detach_host(): void;
   requested_action(): PresentationAction | null;
@@ -141,6 +183,36 @@ function as_interactive(scene: Scene): InteractiveSceneLike | null {
   if ((scene as { is_interactive_scene?: boolean }).is_interactive_scene !== true) return null;
   return scene as unknown as InteractiveSceneLike;
 }
+
+/** A phase execution that may suspend on `next_slide()` and later resume. */
+interface PhaseExecution {
+  promise: Promise<void>;
+  done: boolean;
+  failure: unknown;
+  /** Resolves when the next slide break is reached. */
+  signal: Promise<void>;
+  paused: boolean;
+  /** Saved renderer drawing state while earlier pages are fast-forwarded. */
+  savedDrawFrames: boolean | undefined;
+  skipping: boolean;
+}
+
+type ExecutionOutcome =
+  | { kind: "done" }
+  | { kind: "break" }
+  | { kind: "action"; action: PresentationAction }
+  | { kind: "abort" }
+  | { kind: "error"; error: unknown };
+
+type PageResult =
+  | { type: "advance"; fromBreak: boolean }
+  | { type: "rewind-prev" }
+  | { type: "rewind-current" }
+  | { type: "restart" }
+  | { type: "abort" };
+
+/** A promise that never settles, used when a phase has no slide policy. */
+const NO_SIGNAL: Promise<void> = new Promise<void>(() => {});
 
 export interface ScenePresentationOptions {
   /** Environment services (pointer events, buttons, frame pacing). */
@@ -183,20 +255,29 @@ export class ScenePresentation {
   private activeSceneIndex = -1;
   private phases: PresentationPhase[] = [];
   private phaseIndex = 0;
+  /** Index of the current `next_slide()` page inside the current phase. */
+  private slideIndex = 0;
+  /** Whether the current phase is suspended on a `next_slide()` break. */
+  private slidePaused = false;
+  private execution: PhaseExecution | null = null;
   private pending: PresentationAction | null = null;
   private abortRequested = false;
   private done = false;
   private running = false;
-  private visited = false;
-  private interrupted = false;
   private phaseScheduler: PhaseScheduler | null = null;
   private readonly disposers: Array<() => void> = [];
   /**
-   * Remembered interactive-control values per blueprint page, keyed
-   * `sceneIndex:phaseIndex`.  This is what makes moving back to a blueprint
-   * return with the user's inputs intact.
+   * Remembered interactive-control values per page, keyed
+   * `sceneIndex:phaseIndex:slideIndex`.  This is what makes moving back to a
+   * blueprint return with the user's inputs intact.
    */
   private readonly controlValues = new Map<string, unknown[]>();
+  /**
+   * Number of `next_slide()` pages discovered per phase, keyed
+   * `sceneIndex:phaseIndex`.  A phase is always traversed forward before it
+   * can be reached backwards, so the count of the previous phase is known.
+   */
+  private readonly segmentCounts = new Map<string, number>();
 
   constructor(sceneClasses: SceneConstructor[], options: ScenePresentationOptions) {
     this.sceneClasses = [...sceneClasses];
@@ -288,11 +369,13 @@ export class ScenePresentation {
     this.abortRequested = false;
     this.pending = null;
     this.controlValues.clear();
+    this.segmentCounts.clear();
     this.install_controls();
     this.sceneIndex = 0;
     this.phaseIndex = 0;
-    this.visited = false;
-    this.interrupted = false;
+    this.slideIndex = 0;
+    this.slidePaused = false;
+    this.execution = null;
     try {
       for (;;) {
         if (this.abortRequested) break;
@@ -307,43 +390,32 @@ export class ScenePresentation {
           }
           continue;
         }
-        if (!this.visited) {
-          // Enter the current page: run it (watching for navigation when the
-          // controls are live) and settle on its state.
-          const action = await this.visit_page(this.phaseIndex);
-          this.visited = true;
-          this.interrupted = action !== null;
-          if (action !== null) this.pending = action;
+        const result = await this.play_page();
+        if (result.type === "advance") {
+          if (!this.advance_page(result.fromBreak)) {
+            this.done = true;
+            break;
+          }
           continue;
         }
-        let action = this.take_action();
-        if (action === null) {
-          const phase = this.phases[this.phaseIndex]!;
-          if (this.should_pause(phase.kind)) {
-            this.show_controls(phase.kind);
-            action = await this.wait_for_action();
-            this.hide_controls();
-          } else {
-            if (!this.advance_index()) {
-              this.done = true;
-              break;
-            }
-            this.visited = false;
-            continue;
-          }
-        } else {
-          this.hide_controls();
+        if (result.type === "rewind-prev") {
+          await this.rewind_previous();
+          continue;
         }
-        const finished = await this.navigate(action, this.interrupted);
-        this.interrupted = false;
-        this.visited = false;
-        if (finished) {
-          this.done = true;
-          break;
+        if (result.type === "rewind-current") {
+          await this.rewind_to(this.sceneIndex, this.phaseIndex, this.slideIndex);
+          continue;
         }
+        if (result.type === "restart") {
+          await this.restart_presentation();
+          continue;
+        }
+        this.abortRequested = true;
+        break;
       }
     } finally {
       this.hide_controls();
+      await this.cancel_execution();
       const finishedState = this.state;
       this.dispose_current_scene();
       this.uninstall_controls();
@@ -398,11 +470,14 @@ export class ScenePresentation {
     this.scene = scene;
     this.sceneIndex = index;
     this.activeSceneIndex = index;
+    this.execution = null;
+    this.slideIndex = 0;
+    this.slidePaused = false;
     this.reset_scene(scene);
     scene.setup();
     this.phases = this.phases_of(scene);
     this.phaseIndex = 0;
-    // Wrap the run's scheduler so one segment can be cancelled (skipped or
+    // Wrap the run's scheduler so one page can be cancelled (skipped or
     // restarted) without aborting the whole presentation.
     const base = scene.run_scheduler;
     if (base !== null) {
@@ -424,7 +499,12 @@ export class ScenePresentation {
     this.scene = null;
     this.activeSceneIndex = -1;
     this.phaseScheduler = null;
-    as_interactive(scene)?.detach_host();
+    this.execution = null;
+    this.slidePaused = false;
+    const interactive = as_interactive(scene);
+    interactive?.presentation_cancel_slide();
+    interactive?.presentation_end_phase();
+    interactive?.detach_host();
     this.disposeScene?.(scene);
   }
 
@@ -464,73 +544,239 @@ export class ScenePresentation {
   // --- page execution ----------------------------------------------------------
 
   /**
-   * Run the phase at `index` and settle on its final state.  In slides mode
-   * the navigation controls stay live while it runs, so the user can skip or
-   * restart the segment mid-playback.
+   * Run (or resume) the current page and settle on its final state.  In slides
+   * mode the navigation controls stay live while it runs, so the user can skip
+   * or restart the page mid-playback.
    */
-  private async visit_page(index: number): Promise<PresentationAction | null> {
-    const phase = this.phases[index];
-    const watch = this.slidesMode && this.host.live;
-    if (phase === undefined) return null;
-    if (watch) this.show_controls(phase.kind);
-    else this.hide_controls();
-    const action = await this.run_watching(() => this.run_page(index));
-    if (action !== null) this.hide_controls();
-    return action;
-  }
+  private async play_page(): Promise<PageResult> {
+    const phase = this.phases[this.phaseIndex];
+    if (phase === undefined) return { type: "advance", fromBreak: false };
+    const kind = phase.kind;
+    if (this.execution === null) {
+      this.begin_execution(this.phaseIndex, this.slideIndex);
+    } else if (this.execution.paused) {
+      this.slidePaused = false;
+      this.resume_execution();
+    }
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    const watch = this.slidesMode && this.host.live && interactive !== null;
+    if (!watch) {
+      // No live navigation is possible: run the page straight through (the
+      // scene code's own awaits pace it), then settle and pause if needed.
+      const execution = this.execution;
+      if (execution !== null) await execution.promise;
+      const outcome: ExecutionOutcome =
+        execution === null ? { kind: "done" } : this.execution_result(execution);
+      if (outcome.kind === "error") throw outcome.error;
+      if (outcome.kind === "abort") {
+        await this.cancel_execution();
+        return { type: "abort" };
+      }
+      this.finish_phase_page(kind);
+      if (!this.should_pause(kind)) {
+        this.hide_controls();
+        return { type: "advance", fromBreak: false };
+      }
+      this.show_controls(kind);
+      const action = await this.wait_for_action();
+      this.hide_controls();
+      return this.handle_paused_action(action, kind);
+    }
 
-  private async run_page(index: number): Promise<void> {
-    const phase = this.phases[index]!;
-    await this.run_phase(phase);
-    if (phase.kind === "blueprint") this.restore_control_values(index);
-    this.settle();
+    this.slidePaused = false;
+    this.show_controls(kind);
+    const outcome = await this.watch_execution(true);
+    if (outcome.kind === "error") throw outcome.error;
+    if (outcome.kind === "abort") {
+      await this.cancel_execution();
+      return { type: "abort" };
+    }
+    if (outcome.kind === "action") {
+      const action = outcome.action;
+      if (action === "abort") {
+        await this.cancel_execution();
+        return { type: "abort" };
+      }
+      if (action === "next") {
+        // Finish this page instantly, then let the run loop enter the next
+        // one (the next segment, or the next phase/scene).
+        this.phaseScheduler?.cancel();
+        const end = await this.watch_execution(false);
+        this.phaseScheduler?.resume();
+        if (end.kind === "error") {
+          await this.cancel_execution();
+          throw end.error;
+        }
+        if (end.kind === "abort") {
+          await this.cancel_execution();
+          return { type: "abort" };
+        }
+        this.record_page_controls(kind);
+        if (end.kind === "break") {
+          this.finish_break_page(kind);
+          return { type: "advance", fromBreak: true };
+        }
+        const hasNext = this.has_next_phase();
+        this.finish_phase_page(kind);
+        if (!hasNext) {
+          // "next" on the last page parks instead of finishing the run.
+          this.show_controls(kind);
+          const action = await this.wait_for_action();
+          this.hide_controls();
+          return this.handle_paused_action(action, kind);
+        }
+        return { type: "advance", fromBreak: false };
+      }
+      this.record_page_controls(kind);
+      await this.cancel_execution();
+      if (action === "previous") return { type: "rewind-prev" };
+      if (action === "replay") {
+        this.prepare_replay(kind);
+        return { type: "rewind-current" };
+      }
+      return { type: "restart" };
+    }
+    if (outcome.kind === "break") {
+      this.slidePaused = true;
+      this.finish_break_page(kind);
+      const action = await this.wait_for_action();
+      this.hide_controls();
+      const result = this.handle_paused_action(action, kind);
+      if (
+        result.type === "rewind-prev" ||
+        result.type === "rewind-current" ||
+        result.type === "restart" ||
+        result.type === "abort"
+      ) {
+        await this.cancel_execution();
+      }
+      return result;
+    }
+    // The phase completed: this is its last page.
+    this.finish_phase_page(kind);
+    this.show_controls(kind);
+    const action = await this.wait_for_action();
+    this.hide_controls();
+    return this.handle_paused_action(action, kind);
   }
 
   /**
-   * Run `run` while polling for navigation requests.  Only used in slides
-   * mode with a live host: the request cancels the running play (its current
-   * animation finishes to its end, later animations of the segment are
-   * skipped), the phase function unwinds and the action is returned.
+   * Translate a settled page's navigation action.  Blueprint pages record
+   * their control values here; a replay drops them so the rebuilt page starts
+   * from its initial state.
    */
-  private async run_watching(run: () => Promise<void>): Promise<PresentationAction | null> {
-    if (!this.slidesMode || !this.host.live) {
-      await run();
-      return null;
+  private handle_paused_action(
+    action: PresentationAction,
+    kind: PresentationPhaseKind,
+  ): PageResult {
+    if (action === "next") {
+      this.record_page_controls(kind);
+      return { type: "advance", fromBreak: this.slidePaused };
     }
-    let settled = false;
-    let failure: unknown = null;
-    const promise = run().then(
+    this.record_page_controls(kind);
+    if (action === "previous") return { type: "rewind-prev" };
+    if (action === "replay") {
+      this.prepare_replay(kind);
+      return { type: "rewind-current" };
+    }
+    if (action === "restart") return { type: "restart" };
+    return { type: "abort" };
+  }
+
+  /**
+   * Start executing `phaseIndex` from its start, fast-forwarding its first
+   * `slideIndex` pages when the page is reached through a rewind.  `skipAll`
+   * runs the whole phase without drawing (used for phases before the target
+   * page of a rewind).
+   */
+  private begin_execution(
+    phaseIndex: number,
+    slideIndex: number,
+    options: { skipAll?: boolean } = {},
+  ): void {
+    const scene = this.scene;
+    const phase = this.phases[phaseIndex];
+    if (scene === null || phase === undefined) return;
+    const interactive = as_interactive(scene);
+    const skipAll = options.skipAll === true;
+    const fastForward = skipAll || slideIndex > 0;
+    const execution: PhaseExecution = {
+      promise: Promise.resolve(),
+      done: false,
+      failure: null,
+      signal: NO_SIGNAL,
+      paused: false,
+      savedDrawFrames: undefined,
+      skipping: false,
+    };
+    this.phaseIndex = phaseIndex;
+    this.slideIndex = slideIndex;
+    this.slidePaused = false;
+
+    if (fastForward) this.set_skipping(execution, true);
+
+    if (interactive !== null && this.slidesMode && this.host.live) {
+      const pauseFrom = skipAll ? Number.POSITIVE_INFINITY : Math.max(0, slideIndex);
+      interactive.presentation_begin_phase({
+        pauseFrom,
+        onBreak: (index) => {
+          if (phase.kind === "blueprint") this.restore_control_values(phaseIndex, index);
+          // The break that opens the target page is the last one that is
+          // fast-forwarded; drawing resumes with the page itself.
+          if (!skipAll && index === slideIndex - 1) {
+            this.set_skipping(execution, false);
+          }
+        },
+      });
+      execution.signal = interactive.presentation_slide_break();
+    }
+
+    execution.promise = this.run_phase(phase).then(
       () => {
-        settled = true;
+        execution.done = true;
+        interactive?.presentation_end_phase();
       },
       (error: unknown) => {
-        settled = true;
-        failure = error;
+        execution.failure = error;
+        execution.done = true;
+        interactive?.presentation_end_phase();
       },
     );
+    this.execution = execution;
+  }
+
+  /** Resume the phase suspended at its current slide break. */
+  private resume_execution(): void {
+    const execution = this.execution;
+    if (execution === null) return;
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    if (interactive === null) return;
+    execution.paused = false;
+    interactive.presentation_resume_slide();
+    execution.signal = interactive.presentation_slide_break();
+  }
+
+  /**
+   * Cancel the in-flight phase.  A suspended break is rejected (the async
+   * method unwinds at its `next_slide()` call); a running phase finishes its
+   * cancelled animations and stops at its next break.
+   */
+  private async cancel_execution(): Promise<void> {
+    const execution = this.execution;
+    if (execution === null) return;
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    interactive?.presentation_cancel_slide();
+    this.phaseScheduler?.cancel();
     try {
-      for (;;) {
-        if (settled) {
-          if (failure !== null) throw failure;
-          return null;
-        }
-        const action = this.take_action();
-        if (action !== null) {
-          this.phaseScheduler?.cancel();
-          await promise;
-          if (failure !== null) throw failure;
-          return action;
-        }
-        if (this.abortRequested || this.scene?.run_aborted()) {
-          this.phaseScheduler?.cancel();
-          await promise;
-          return "abort";
-        }
-        await this.host.nextFrame();
-      }
-    } finally {
-      this.phaseScheduler?.resume();
+      await execution.promise;
+    } catch {
+      /* the phase promise is normalised above; keep the teardown quiet */
     }
+    this.set_skipping(execution, false);
+    interactive?.presentation_end_phase();
+    this.execution = null;
+    this.slidePaused = false;
+    this.phaseScheduler?.resume();
   }
 
   private async run_phase(phase: PresentationPhase): Promise<void> {
@@ -546,26 +792,104 @@ export class ScenePresentation {
   }
 
   /**
-   * Run a phase instantly: the renderer neither draws nor waits, so the phase
-   * only advances the state (used while rebuilding earlier pages).
+   * Race the in-flight phase against its next slide break, navigation
+   * requests and abort.  A suspended break keeps the phase promise alive, so
+   * the same execution can be resumed by the next page.
    */
-  private async run_phase_skipping(phase: PresentationPhase): Promise<void> {
+  private async watch_execution(watchActions: boolean): Promise<ExecutionOutcome> {
+    const execution = this.execution;
+    if (execution === null) return { kind: "done" };
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    if (!this.host.live) {
+      await execution.promise;
+      return this.execution_result(execution);
+    }
+    for (;;) {
+      if (execution.done) return this.execution_result(execution);
+      if (
+        execution.paused ||
+        (interactive !== null && interactive.presentation_slide_pending())
+      ) {
+        execution.paused = true;
+        return { kind: "break" };
+      }
+      if (watchActions) {
+        const action = this.take_action();
+        if (action !== null) return { kind: "action", action };
+      }
+      if (this.abortRequested || this.scene?.run_aborted()) return { kind: "abort" };
+      const nextFrame = this.host.nextFrame();
+      await Promise.race([execution.promise, execution.signal, nextFrame]);
+    }
+  }
+
+  private execution_result(execution: PhaseExecution): ExecutionOutcome {
+    if (execution.failure === null) return { kind: "done" };
+    if (execution.failure instanceof SlideCancelledError) return { kind: "done" };
+    return { kind: "error", error: execution.failure };
+  }
+
+  private settle_break_page(kind: PresentationPhaseKind): void {
+    if (kind === "blueprint") this.restore_control_values(this.phaseIndex, this.slideIndex);
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    const breaks = interactive?.presentation_phase_breaks() ?? this.slideIndex + 1;
+    const key = this.phase_key(this.phaseIndex);
+    const count = Math.max(this.segmentCounts.get(key) ?? 1, breaks + 1);
+    this.segmentCounts.set(key, count);
+    this.settle();
+    this.show_controls(kind);
+  }
+
+  private finish_break_page(kind: PresentationPhaseKind): void {
+    this.settle_break_page(kind);
+  }
+
+  /**
+   * Finish the last page of a phase: restore its controls, remember its page
+   * count and release the execution.  The page stays displayed for the
+   * caller's pause.
+   */
+  private finish_phase_page(kind: PresentationPhaseKind): void {
+    const execution = this.execution;
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    if (kind === "blueprint") this.restore_control_values(this.phaseIndex, this.slideIndex);
+    const breaks = interactive?.presentation_phase_breaks() ?? this.slideIndex;
+    const key = this.phase_key(this.phaseIndex);
+    const count = Math.max(
+      this.segmentCounts.get(key) ?? 1,
+      this.slideIndex + 1,
+      breaks + 1,
+    );
+    this.segmentCounts.set(key, count);
+    if (execution !== null) {
+      this.set_skipping(execution, false);
+      interactive?.presentation_end_phase();
+    }
+    this.execution = null;
+    this.slidePaused = false;
+    this.settle();
+  }
+
+  /** Turn fast-forward drawing on/off for one execution. */
+  private set_skipping(execution: PhaseExecution, skip: boolean): void {
     const renderer = this.scene?.renderer as
       | { drawFrames?: boolean; set_skip_animations?: (skip: boolean) => void }
       | null
       | undefined;
-    const savedDraw = renderer?.drawFrames;
-    const setSkip = renderer?.set_skip_animations;
-    setSkip?.call(renderer, true);
-    if (renderer !== null && renderer !== undefined) renderer.drawFrames = false;
-    try {
-      await this.run_phase(phase);
-    } finally {
-      setSkip?.call(renderer, false);
-      if (renderer !== null && renderer !== undefined && savedDraw !== undefined) {
-        renderer.drawFrames = savedDraw;
-      }
+    if (renderer === null || renderer === undefined) return;
+    if (skip) {
+      if (execution.skipping) return;
+      execution.savedDrawFrames = renderer.drawFrames;
+      renderer.set_skip_animations?.(true);
+      renderer.drawFrames = false;
+      execution.skipping = true;
+      return;
     }
+    if (!execution.skipping) return;
+    renderer.set_skip_animations?.(false);
+    renderer.drawFrames = execution.savedDrawFrames ?? true;
+    execution.savedDrawFrames = undefined;
+    execution.skipping = false;
   }
 
   /** Draw one frame in the settled phase and notify state listeners. */
@@ -582,16 +906,37 @@ export class ScenePresentation {
    * Run a phase with animations skipped, then settle its final state without
    * drawing.  A fast-forwarded page must reach the same state a live page
    * would: a blueprint applies its reactions once (state a later construct
-   * builds on), and a construct runs its updaters once.  `run_phase_skipping`
-   * alone only builds the mobjects, so without this the skipped page's model
-   * would stay at its raw construction values.
+   * builds on), and a construct runs its updaters once.  The skipped page's
+   * model would otherwise stay at its raw construction values.
    */
-  private async run_skipped_page(index: number): Promise<void> {
+  private async run_skipped_phase(index: number): Promise<void> {
     const phase = this.phases[index];
     if (phase === undefined) return;
-    await this.run_phase_skipping(phase);
-    if (phase.kind === "blueprint") this.restore_control_values(index);
+    this.phaseIndex = index;
+    this.slideIndex = 0;
+    this.begin_execution(index, 0, { skipAll: true });
+    const execution = this.execution;
+    if (execution === null) return;
+    await execution.promise;
+    if (execution.failure !== null && !(execution.failure instanceof SlideCancelledError)) {
+      this.release_execution(execution);
+      throw execution.failure;
+    }
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    const breaks = interactive?.presentation_phase_breaks() ?? 0;
+    if (phase.kind === "blueprint") this.restore_control_values(index, breaks);
+    const key = this.phase_key(index);
+    this.segmentCounts.set(key, Math.max(this.segmentCounts.get(key) ?? 1, breaks + 1));
+    this.release_execution(execution);
     this.settle_skipped_phase();
+  }
+
+  private release_execution(execution: PhaseExecution): void {
+    this.set_skipping(execution, false);
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    interactive?.presentation_end_phase();
+    if (this.execution === execution) this.execution = null;
+    this.slidePaused = false;
   }
 
   /** One non-drawing frame for a fast-forwarded page (updaters/reactions only). */
@@ -631,38 +976,91 @@ export class ScenePresentation {
   // --- navigation -------------------------------------------------------------
 
   /**
-   * Rebuild the current scene from its start and fast-forward the phases
-   * before `target`, then land on `target` (not yet visited).  Blueprint
-   * values are restored while fast-forwarding so the replay continues from the
-   * remembered inputs; each skipped page is settled (see
-   * {@link run_skipped_page}) so the replayed state is complete.
+   * Rebuild the current scene from its start, fast-forward the phases before
+   * `targetPhase`, then start `targetPhase` at `targetSlide`.  Blueprint values
+   * are restored while fast-forwarding so the replay continues from the
+   * remembered inputs.
    */
-  private async rewind_before(target: number): Promise<void> {
+  private async rewind_to(
+    sceneIndex: number,
+    phaseIndex: number,
+    slideIndex: number,
+  ): Promise<void> {
+    await this.cancel_execution();
     const scene = this.scene;
-    if (scene === null) return;
-    this.reset_scene(scene);
-    scene.setup();
-    this.phases = this.phases_of(scene);
-    for (let index = 0; index < target; index += 1) {
-      await this.run_skipped_page(index);
+    if (scene === null || this.activeSceneIndex !== sceneIndex) {
+      this.sceneIndex = sceneIndex;
+      await this.activate_scene(sceneIndex);
+    } else {
+      this.reset_scene(scene);
+      scene.setup();
+      this.phases = this.phases_of(scene);
+      this.phaseIndex = 0;
+      this.slideIndex = 0;
+      this.slidePaused = false;
     }
-    this.phaseIndex = Math.max(0, target);
+    await this.start_rewind_target(phaseIndex, slideIndex);
   }
 
-  /**
-   * Rebuild the scene and fast-forward through the target phase itself: used
-   * after the user skipped a playing segment, so the next page starts from the
-   * complete state of the current one.
-   */
-  private async settle_skipping(target: number): Promise<void> {
-    await this.rewind_before(target);
-    await this.run_skipped_page(target);
+  /** Fast-forward the phases before the target, then start the target. */
+  private async start_rewind_target(phaseIndex: number, slideIndex: number): Promise<void> {
+    this.phaseIndex = 0;
+    this.slideIndex = 0;
+    this.slidePaused = false;
+    if (this.phases.length === 0) return;
+    const targetPhase = Math.min(Math.max(0, phaseIndex), this.phases.length - 1);
+    for (let index = 0; index < targetPhase; index += 1) {
+      await this.run_skipped_phase(index);
+    }
+    this.phaseIndex = targetPhase;
+    this.slideIndex = Math.max(0, slideIndex);
+    this.begin_execution(targetPhase, this.slideIndex);
+  }
+
+  /** Move to the page before the current one. */
+  private async rewind_previous(): Promise<void> {
+    await this.cancel_execution();
+    if (this.slideIndex > 0) {
+      await this.rewind_to(this.sceneIndex, this.phaseIndex, this.slideIndex - 1);
+      return;
+    }
+    if (this.phaseIndex > 0) {
+      const count = this.segment_count(this.sceneIndex, this.phaseIndex - 1);
+      await this.rewind_to(this.sceneIndex, this.phaseIndex - 1, count - 1);
+      return;
+    }
+    if (this.sceneIndex > 0) {
+      const sceneIndex = this.sceneIndex - 1;
+      this.sceneIndex = sceneIndex;
+      await this.activate_scene(sceneIndex);
+      const lastPhase = this.phases.length - 1;
+      if (lastPhase < 0) return;
+      const count = this.segment_count(sceneIndex, lastPhase);
+      await this.start_rewind_target(lastPhase, count - 1);
+    }
+  }
+
+  /** Rebuild the whole presentation from its first page. */
+  private async restart_presentation(): Promise<void> {
+    await this.cancel_execution();
+    this.controlValues.clear();
+    this.segmentCounts.clear();
+    this.phaseIndex = 0;
+    this.slideIndex = 0;
+    this.slidePaused = false;
+    this.sceneIndex = 0;
+    // `activate_scene` disposes the previous scene before creating the new
+    // instance (the old code dropped the reference and leaked the instance).
+    await this.activate_scene(0);
   }
 
   /** Move the page cursor forward without running anything. */
   private advance_index(): boolean {
+    this.execution = null;
+    this.slidePaused = false;
     if (this.phaseIndex + 1 < this.phases.length) {
       this.phaseIndex += 1;
+      this.slideIndex = 0;
       return true;
     }
     if (this.sceneIndex + 1 < this.sceneClasses.length) {
@@ -670,68 +1068,24 @@ export class ScenePresentation {
       this.scene = null;
       this.activeSceneIndex = -1;
       this.phaseIndex = 0;
+      this.slideIndex = 0;
       return true;
     }
     return false;
   }
 
   /**
-   * Apply a navigation action.  Returns `true` when the presentation is over
-   * (advanced past the last page).  The caller re-visits the target page.
+   * Advance one page.  A break means the next segment of the same phase
+   * (the suspended execution is resumed by the next `play_page`); otherwise
+   * move to the next phase or scene.
    */
-  private async navigate(action: PresentationAction, interrupted: boolean): Promise<boolean> {
-    switch (action) {
-      case "abort":
-        this.abortRequested = true;
-        return false;
-      case "next": {
-        const phase = this.phases[this.phaseIndex]!;
-        if (phase.kind === "blueprint") this.record_control_values();
-        // The last page never advances to a finished state: the run parks on
-        // it (take_action already ignores the request; this guards any path
-        // that bypasses it).
-        if (!this.has_next_phase()) return false;
-        // Skipping a playing segment jumps to its end state before the next
-        // page builds on it.
-        if (interrupted) await this.settle_skipping(this.phaseIndex);
-        if (!this.advance_index()) return true;
-        return false;
-      }
-      case "previous": {
-        const phase = this.phases[this.phaseIndex]!;
-        if (phase.kind === "blueprint") this.record_control_values();
-        if (this.phaseIndex > 0) {
-          await this.rewind_before(this.phaseIndex - 1);
-          return false;
-        }
-        if (this.sceneIndex > 0) {
-          this.sceneIndex -= 1;
-          this.scene = null;
-          this.activeSceneIndex = -1;
-          await this.activate_scene(this.sceneIndex);
-          await this.rewind_before(this.phases.length - 1);
-          return false;
-        }
-        return false;
-      }
-      case "replay": {
-        const phase = this.phases[this.phaseIndex]!;
-        if (phase.kind === "blueprint") {
-          // Replaying a blueprint starts from the page's default state: drop
-          // the remembered values so the rebuilt controls show init values.
-          this.controlValues.delete(this.value_key(this.phaseIndex));
-        }
-        await this.rewind_before(this.phaseIndex);
-        return false;
-      }
-      case "restart":
-        this.controlValues.clear();
-        this.sceneIndex = 0;
-        this.scene = null;
-        this.activeSceneIndex = -1;
-        await this.activate_scene(0);
-        return false;
+  private advance_page(fromBreak: boolean): boolean {
+    this.slidePaused = false;
+    if (fromBreak) {
+      this.slideIndex += 1;
+      return true;
     }
+    return this.advance_index();
   }
 
   // --- waiting / actions -------------------------------------------------------
@@ -764,8 +1118,9 @@ export class ScenePresentation {
     }
     if (action === null) return null;
     // The last page has nothing after it: "next" is a no-op rather than a
-    // finish, so the run parks there.
-    if (action === "next" && !this.has_next_phase()) return null;
+    // finish, so the run parks there.  At a slide break there is always a next
+    // page, even when the phase is the last one.
+    if (action === "next" && !this.can_advance()) return null;
     // Scene-level JS calls (`scene.previous_step()`) honour the same slides
     // mode gate as the player's own methods.
     if (!this.slidesMode && (action === "previous" || action === "replay")) return null;
@@ -774,20 +1129,39 @@ export class ScenePresentation {
 
   // --- control values ----------------------------------------------------------
 
-  private value_key(phaseIndex: number): string {
-    return `${this.sceneIndex}:${phaseIndex}`;
+  private phase_key(phaseIndex: number, sceneIndex = this.sceneIndex): string {
+    return `${sceneIndex}:${phaseIndex}`;
   }
 
-  private record_control_values(): void {
-    const interactive = this.scene === null ? null : as_interactive(this.scene);
-    if (interactive === null) return;
-    this.controlValues.set(this.value_key(this.phaseIndex), interactive.presentation_control_values());
+  private segment_count(sceneIndex: number, phaseIndex: number): number {
+    return Math.max(1, this.segmentCounts.get(this.phase_key(phaseIndex, sceneIndex)) ?? 1);
   }
 
-  private restore_control_values(phaseIndex: number): void {
+  private value_key(phaseIndex: number, slideIndex: number): string {
+    return `${this.sceneIndex}:${phaseIndex}:${slideIndex}`;
+  }
+
+  private record_page_controls(kind: PresentationPhaseKind): void {
+    if (kind !== "blueprint") return;
     const interactive = this.scene === null ? null : as_interactive(this.scene);
     if (interactive === null) return;
-    const values = this.controlValues.get(this.value_key(phaseIndex));
+    this.controlValues.set(
+      this.value_key(this.phaseIndex, this.slideIndex),
+      interactive.presentation_control_values(),
+    );
+  }
+
+  private prepare_replay(kind: PresentationPhaseKind): void {
+    if (kind !== "blueprint") return;
+    // Replaying a blueprint starts from the page's default state: drop the
+    // remembered values so the rebuilt controls show init values.
+    this.controlValues.delete(this.value_key(this.phaseIndex, this.slideIndex));
+  }
+
+  private restore_control_values(phaseIndex: number, slideIndex: number): void {
+    const interactive = this.scene === null ? null : as_interactive(this.scene);
+    if (interactive === null) return;
+    const values = this.controlValues.get(this.value_key(phaseIndex, slideIndex));
     if (values !== undefined) interactive.presentation_set_control_values(values);
   }
 
@@ -803,11 +1177,14 @@ export class ScenePresentation {
   }
 
   private can_advance(): boolean {
-    return this.has_next_phase();
+    // A suspended break always has a next page, even in the last phase.
+    // While a phase plays, "next" appears only when a following phase/scene
+    // exists; on a last-phase segment it becomes available at the break.
+    return this.slidePaused || this.has_next_phase();
   }
 
   private can_step_back(): boolean {
-    return this.phaseIndex > 0 || this.sceneIndex > 0;
+    return this.slideIndex > 0 || this.phaseIndex > 0 || this.sceneIndex > 0;
   }
 
   private show_controls(_kind: PresentationPhaseKind): void {

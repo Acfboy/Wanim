@@ -700,6 +700,21 @@ await check("nested def with self.play is awaited at its call site", async () =>
   assert.match(js, /await step\(\)/);
 });
 
+await check("next_slide is auto-awaited and makes the method async", async () => {
+  const js = await compilePython(
+    [
+      "class Demo(InteractiveScene):",
+      "    def construct(self):",
+      "        self.next_slide()",
+      "        print('after')",
+      "",
+    ].join("\n"),
+    { await_scene_methods: true },
+  );
+  assert.match(js, /async function construct/);
+  assert.match(js, /await self\.next_slide\(\)/);
+});
+
 await check("direction-vector arithmetic lowers to ρσ_op_* helpers", async () => {
   const js = await compilePython(
     ["a = UP + DOWN", "b = 3 * UP", "c = UP * 3", ""].join("\n"),

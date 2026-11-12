@@ -20,7 +20,9 @@
  *    buttons, keyboard shortcuts and navigation match multi-scene runs.
  *
  * Multiple blueprint/construct pairs can be scheduled with
- * {@link set_storyboard}; each pair is played in order.
+ * {@link set_storyboard}; each pair is played in order.  In slides mode a
+ * single phase can also be split into several pages with {@link next_slide},
+ * without adding helper methods.
  *
  * The stepwise surface consumed by {@link ScenePresentation} (phase list, one
  * phase execution, one interaction frame, control-value snapshots) is public
@@ -33,8 +35,10 @@ import { isInteractiveControl, type InteractiveControl } from "../interactive/co
 import { NullInteractiveHost, type InteractiveHost } from "../interactive/host.js";
 import {
   ScenePresentation,
+  SlideCancelledError,
   type PresentationAction,
   type PresentationPhase,
+  type SlidePhasePolicy,
 } from "../interactive/presentation.js";
 import type { SceneConstructor } from "../renderer/scene_runner.js";
 import { is_thenable } from "../utils/scheduler.js";
@@ -130,6 +134,19 @@ export class InteractiveScene extends Scene {
   private _requestRestart = false;
   private _requestPrevious = false;
   private _requestReplay = false;
+  /**
+   * Slides-mode page breaks.  The player installs a policy with
+   * {@link presentation_begin_phase}; every `self.next_slide()` call then
+   * reports its index to the policy and either returns immediately (an earlier
+   * segment being fast-forwarded) or suspends on a gate until the player
+   * resumes it.
+   */
+  private _slidePolicy: SlidePhasePolicy | null = null;
+  private _slideBreakIndex = 0;
+  private _slideBreakPending = false;
+  private _slideCancelled = false;
+  private _slideGate: { resolve: () => void; reject: (error: unknown) => void } | null = null;
+  private _slideWaiters: Array<() => void> = [];
 
   constructor(options: InteractiveSceneOptions = {}) {
     super(options);
@@ -325,6 +342,56 @@ export class InteractiveScene extends Scene {
     this.replay_step();
   }
 
+  /**
+   * Split the current `blueprint`/`construct` into pages at this point.
+   *
+   * In slides mode the player ends the current page here and runs the rest of
+   * the method as the next page after the reader presses "next"; in the other
+   * modes it does nothing.  The effect matches splitting the method into two
+   * helpers and scheduling them with {@link set_storyboard}, but the scene
+   * keeps one method and the state built before the call stays alive (the
+   * scene is not rebuilt between the two pages).
+   *
+   * The Python compiler awaits this call automatically, like `self.play(...)`
+   * and `self.wait(...)`, so scene code stays synchronous-looking:
+   *
+   * ```python
+   * def construct(self):
+   *     self.play(Create(Circle()))
+   *     self.next_slide()
+   *     self.play(Create(Square()))
+   * ```
+   *
+   * The break applies to the phase that is running: a `blueprint` break keeps
+   * the interaction page live on both sides, a `construct` break pauses
+   * between the two animation halves.
+   */
+  async next_slide(): Promise<void> {
+    const policy = this._slidePolicy;
+    if (policy === null) return;
+    if (this._slideCancelled) throw new SlideCancelledError();
+    const index = this._slideBreakIndex;
+    this._slideBreakIndex += 1;
+    policy.onBreak?.(index);
+    if (index < policy.pauseFrom) return;
+    if (this._slideCancelled) throw new SlideCancelledError();
+    await new Promise<void>((resolve, reject) => {
+      this._slideGate = { resolve, reject };
+      this._slideBreakPending = true;
+      // Wake the player, which may be waiting on the break signal.
+      for (const wake of this._slideWaiters.splice(0)) wake();
+    });
+    if (this._slideCancelled) throw new SlideCancelledError();
+    // The rest of the blueprint may add mobjects (and reactions) that did not
+    // exist when the page first settled; apply the model once on resume.
+    if (this._phaseKind === "blueprint") this._reactionsPending = true;
+  }
+
+  /** Alias of {@link next_slide}. */
+  async nextSlide(): Promise<void> {
+    return this.next_slide();
+  }
+
   /** Request that the whole presentation restart from the first page. */
   restart(): void {
     if (this._presentation !== null) {
@@ -387,7 +454,79 @@ export class InteractiveScene extends Scene {
 
   /** Drop all scene state so phases can rebuild from scratch. */
   presentation_reset(): void {
+    this.presentation_end_phase();
     this.reset_interaction_state();
+  }
+
+  /**
+   * Prepare the scene for one phase execution.  The policy says which
+   * `next_slide()` break ends a page: breaks before `pauseFrom` continue
+   * immediately (the player is fast-forwarding earlier segments), the break at
+   * `pauseFrom` pauses, and `onBreak` runs for every break (the player uses it
+   * to restore a page's controls and switch off fast-forward drawing).
+   *
+   * Without a policy (the other presentation modes, two-view, or a scene run
+   * outside a player) {@link next_slide} is a no-op.
+   */
+  presentation_begin_phase(policy: SlidePhasePolicy): void {
+    this.presentation_end_phase();
+    this._slidePolicy = policy;
+    this._slideBreakIndex = 0;
+  }
+
+  /** Finish the current phase execution and drop any pending slide gate. */
+  presentation_end_phase(): void {
+    this._slidePolicy = null;
+    this._slideBreakPending = false;
+    this._slideCancelled = false;
+    this._slideGate = null;
+    this._slideWaiters = [];
+  }
+
+  /** Whether the phase is currently suspended on a `next_slide()` break. */
+  presentation_slide_pending(): boolean {
+    return this._slideBreakPending;
+  }
+
+  /** Number of `next_slide()` breaks seen in the current phase execution. */
+  presentation_phase_breaks(): number {
+    return this._slideBreakIndex;
+  }
+
+  /**
+   * Resolve when the phase reaches its next `next_slide()` break.  The player
+   * registers this before running (or resuming) a phase and races it against
+   * the phase promise.
+   */
+  presentation_slide_break(): Promise<void> {
+    if (this._slideBreakPending) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this._slideWaiters.push(resolve);
+    });
+  }
+
+  /** Resume a phase suspended on a slide break. */
+  presentation_resume_slide(): void {
+    this._slideBreakPending = false;
+    const gate = this._slideGate;
+    this._slideGate = null;
+    gate?.resolve();
+  }
+
+  /**
+   * Cancel the phase execution: a suspended break rejects so the unwinding
+   * async method stops at its `next_slide()` call, and later breaks throw
+   * immediately.
+   */
+  presentation_cancel_slide(): void {
+    this._slideCancelled = true;
+    const wasPending = this._slideBreakPending;
+    this._slideBreakPending = false;
+    const gate = this._slideGate;
+    this._slideGate = null;
+    if (wasPending || gate !== null) {
+      gate?.reject(new SlideCancelledError());
+    }
   }
 
   /** Snapshot the current value of every interactive control, in tree order. */

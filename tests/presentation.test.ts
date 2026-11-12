@@ -658,3 +658,331 @@ describe("ScenePresentation", () => {
     expect(controller.state.done).toBe(true);
   });
 });
+
+describe("ScenePresentation next_slide page breaks", () => {
+  test("slides: next_slide splits one construct into pages", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    const seen: string[] = [];
+    class SplitConstruct extends InteractiveScene {
+      async construct(): Promise<void> {
+        seen.push("one");
+        await this.next_slide();
+        seen.push("two");
+        await this.next_slide();
+        seen.push("three");
+      }
+    }
+    const controller = new ScenePresentation([SplitConstruct], {
+      host,
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    const run = controller.run();
+    await host.advance(2);
+
+    // The first page pauses before "two" runs.
+    expect(seen).toEqual(["one"]);
+    expect(controller.state.phaseKind).toBe("construct");
+    expect(controller.state.canNext).toBe(true);
+    expect(host.visible.get("next")).toBe(true);
+
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual(["one", "two"]);
+    expect(controller.state.canPrevious).toBe(true);
+
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual(["one", "two", "three"]);
+
+    // The last page parks: a further "next" is a no-op.
+    expect(controller.state.canNext).toBe(false);
+    expect(host.visible.get("next")).toBe(false);
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual(["one", "two", "three"]);
+
+    controller.abort();
+    await host.advance(1);
+    await run;
+  });
+
+  test("slides: previous and replay walk the next_slide pages", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    const seen: number[] = [];
+    class SplitConstruct extends InteractiveScene {
+      async construct(): Promise<void> {
+        seen.push(1);
+        await this.next_slide();
+        seen.push(2);
+        await this.next_slide();
+        seen.push(3);
+      }
+    }
+    const controller = new ScenePresentation([SplitConstruct], {
+      host,
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    const run = controller.run();
+    await host.advance(2);
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual([1, 2]);
+
+    // Previous goes back one segment (not one whole phase), rebuilding the
+    // construct from its start and pausing at the first break again.
+    host.click("previous");
+    await host.advance(3);
+    expect(seen).toEqual([1, 2, 1]);
+
+    // Replay re-runs that same segment from its start too.
+    host.click("replay");
+    await host.advance(3);
+    expect(seen).toEqual([1, 2, 1, 1]);
+
+    // Walking forward resumes the suspended execution: segment 2, then 3.
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual([1, 2, 1, 1, 2]);
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual([1, 2, 1, 1, 2, 3]);
+
+    controller.abort();
+    await host.advance(1);
+    await run;
+  });
+
+  test("slides: previous across a phase lands on its last next_slide page", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    const seen: string[] = [];
+    class TwoPhases extends InteractiveScene {
+      override setup(): void {
+        this.set_storyboard([
+          [null, this.first],
+          [null, this.second],
+        ]);
+      }
+
+      async first(): Promise<void> {
+        seen.push("a");
+        await this.next_slide();
+        seen.push("b");
+        await this.next_slide();
+        seen.push("c");
+      }
+
+      async second(): Promise<void> {
+        seen.push("d");
+      }
+    }
+    const controller = new ScenePresentation([TwoPhases], {
+      host,
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    const run = controller.run();
+    await host.advance(2);
+    host.click("next");
+    await host.advance(2);
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual(["a", "b", "c"]);
+
+    // Enter the second phase.
+    host.click("next");
+    await host.advance(2);
+    expect(seen).toEqual(["a", "b", "c", "d"]);
+
+    // Previous rebuilds the first phase and plays its last page ("c").  The
+    // earlier pages still execute while fast-forwarding, so they append to
+    // the log too; only the target page is drawn and paused on.
+    host.click("previous");
+    await host.advance(4);
+    expect(seen).toEqual(["a", "b", "c", "d", "a", "b", "c"]);
+
+    // One more previous goes to the middle page ("b"), fast-forwarding "a".
+    host.click("previous");
+    await host.advance(4);
+    expect(seen).toEqual(["a", "b", "c", "d", "a", "b", "c", "a", "b"]);
+
+    controller.abort();
+    await host.advance(1);
+    await run;
+  });
+
+  test("slides: a blueprint can split into interactive pages and remember inputs", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    class SplitBlueprint extends InteractiveScene {
+      first!: Slider;
+      second!: Slider;
+      secondUpdates = 0;
+
+      async blueprint(): Promise<void> {
+        this.first = new Slider({
+          start: [-2, 0, 0],
+          end: [2, 0, 0],
+          value_range: [0, 10],
+          init_value: 1,
+        });
+        this.add(this.first);
+        await this.next_slide();
+        this.second = new Slider({
+          start: [-2, -2, 0],
+          end: [2, -2, 0],
+          value_range: [0, 10],
+          init_value: 5,
+        });
+        this.second.add_reaction(() => {
+          this.secondUpdates += 1;
+        });
+        this.add(this.second);
+      }
+    }
+    const controller = new ScenePresentation([SplitBlueprint], {
+      host,
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    const run = controller.run();
+    await host.advance(2);
+    const scene = factory.created[0] as SplitBlueprint;
+    expect(scene.mobjects.length).toBe(1);
+
+    // Drag the first page's slider to its maximum before leaving.
+    host.press([2, 0, 0]);
+    host.release();
+    await host.advance(1);
+    expect(scene.first.get_value()).toBe(10);
+
+    host.click("next");
+    await host.advance(2);
+    expect(scene.mobjects.length).toBe(2);
+    expect(scene.second.get_value()).toBe(5);
+    // A reaction registered after the break gets its first pass when the
+    // resumed blueprint page settles.
+    expect(scene.secondUpdates).toBeGreaterThan(0);
+
+    // Previous returns to the first page with the remembered input.
+    host.click("previous");
+    await host.advance(3);
+    expect(scene.mobjects.length).toBe(1);
+    expect(scene.first.get_value()).toBe(10);
+
+    // Replay drops the remembered input and shows the initial value.
+    host.click("replay");
+    await host.advance(3);
+    expect(scene.first.get_value()).toBe(1);
+
+    controller.abort();
+    await host.advance(1);
+    await run;
+  });
+
+  test("normal mode ignores next_slide", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    const seen: string[] = [];
+    class SplitConstruct extends InteractiveScene {
+      async construct(): Promise<void> {
+        seen.push("a");
+        await this.next_slide();
+        seen.push("b");
+      }
+    }
+    const controller = new ScenePresentation([SplitConstruct], {
+      host,
+      createScene: factory.create,
+    });
+    await controller.run();
+    expect(seen).toEqual(["a", "b"]);
+    expect(controller.state.done).toBe(true);
+  });
+
+  test("headless slides mode plays every next_slide page", async () => {
+    const factory = interactiveFactory(new FakeHost());
+    const seen: string[] = [];
+    class SplitConstruct extends InteractiveScene {
+      async construct(): Promise<void> {
+        seen.push("a");
+        await this.next_slide();
+        seen.push("b");
+        await this.next_slide();
+        seen.push("c");
+      }
+    }
+    const controller = new ScenePresentation([SplitConstruct], {
+      host: new NullInteractiveHost(),
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    await controller.run();
+    expect(seen).toEqual(["a", "b", "c"]);
+    expect(controller.state.done).toBe(true);
+  });
+
+  test("slides: next during playback finishes the page and enters the next one", async () => {
+    const host = new FakeHost();
+    const factory = interactiveFactory(host);
+    const seen: number[] = [];
+    let release: (() => void) | null = null;
+    class Slow extends InteractiveScene {
+      async construct(): Promise<void> {
+        seen.push(1);
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        seen.push(2);
+        await this.next_slide();
+        seen.push(3);
+        await this.next_slide();
+        seen.push(4);
+      }
+    }
+    class After extends InteractiveScene {
+      construct(): void {
+        seen.push(9);
+      }
+    }
+    const controller = new ScenePresentation([Slow, After], {
+      host,
+      slidesMode: true,
+      createScene: factory.create,
+    });
+    const run = controller.run();
+    await host.advance(2);
+
+    // The first page is still playing and the navigation controls are live
+    // because a later phase exists.
+    expect(seen).toEqual([1]);
+    expect(host.visible.get("next")).toBe(true);
+
+    host.click("next");
+    await host.advance(1);
+    release?.();
+    await host.advance(3);
+
+    // Page 0 finished, page 1 ("3") ran and paused; page 2 ("4") waits.
+    expect(seen).toEqual([1, 2, 3]);
+
+    host.click("next");
+    await host.advance(3);
+    expect(seen).toEqual([1, 2, 3, 4]);
+
+    // The last page of the first phase pauses; another "next" enters the
+    // following phase.
+    host.click("next");
+    await host.advance(3);
+    expect(seen).toEqual([1, 2, 3, 4, 9]);
+
+    controller.abort();
+    await host.advance(1);
+    await run;
+  });
+});
+
