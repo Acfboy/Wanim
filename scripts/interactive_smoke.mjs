@@ -6,9 +6,12 @@
 //   2. InteractiveLinearTransformationScene: the scene installs no controls of
 //      its own; the page wires a DraggablePoint to `set_matrix`, and dragging
 //      it updates the transformed plane and tracked vectors.
+//   3. Primitive methods: Python str/Number methods (`strip`, `rstrip`,
+//      `replace`, `split`, `.item()`, `.real`) run across the iframe boundary
+//      through `ρσ_getdot` and must see the sandbox prototypes, not the host's.
 //
 // Playwright drives real pointer events on a canvas; the scene reads its
-// state back through `window.__scene`.  Both scenes are compiled from Python
+// state back through `window.__scene`.  The scenes are compiled from Python
 // by the same py2js bridge the playground uses, so this also covers the
 // keyword/constructor translation path.
 //
@@ -81,7 +84,31 @@ class LinearDemo(InteractiveLinearTransformationScene):
         self.apply_matrix([[1, 1], [0, 1]], run_time=2)
 `;
 
-const SCENES = { drag: DRAG_SCENE, linear: LINEAR_SCENE };
+const PRIMITIVE_SCENE = `from manim import *
+
+class PrimitiveMethodsDemo(InteractiveScene):
+    def blueprint(self):
+        # The drag point keeps the interactive host live; the rest exercises
+        # Python methods on unboxed JS primitives.  Translated scenes run in
+        # an iframe whose String/Number prototypes carry installPythonShims,
+        # while ρσ_getdot is a host-realm helper.
+        self.point = DraggablePoint([0, 0, 0], color=YELLOW, radius=0.12)
+        self.add(self.point)
+
+        text = "  hi  "
+        self.stripped = text.strip()
+        self.formatted = f"{1.234:.2f}".rstrip("0").rstrip(".")
+        self.replaced = "a-b-c".replace("-", "+")
+        self.parts = "a,b".split(",")
+        self.text_length = text.length
+
+        self.number_item = (5).item()
+        self.number_real = (1.5).real
+        self.number_imag = (1.5).imag
+        self.native_fixed = (1.234).toFixed(2)
+`;
+
+const SCENES = { drag: DRAG_SCENE, linear: LINEAR_SCENE, primitives: PRIMITIVE_SCENE };
 
 function pageHtml(source) {
   return `<!doctype html>
@@ -258,6 +285,19 @@ async function main() {
             matrix: scene.get_matrix?.() ?? null,
             vector: vector ? [vector[0], vector[1]] : null,
             square: scene.square ? center(scene.square) : null,
+            primitives: scene.stripped !== undefined
+              ? {
+                  stripped: String(scene.stripped),
+                  formatted: String(scene.formatted),
+                  replaced: String(scene.replaced),
+                  parts: Array.from(scene.parts, String),
+                  textLength: scene.text_length,
+                  numberItem: scene.number_item,
+                  numberReal: scene.number_real,
+                  numberImag: scene.number_imag,
+                  nativeFixed: scene.native_fixed,
+                }
+              : null,
             errors: window.__errors,
           };
         });
@@ -279,6 +319,19 @@ async function main() {
               ? Object.keys(window.__scene).filter((key) => key.startsWith("interactive") || key.startsWith("basis") || key === "point")
               : null,
             host: window.__scene?.interactive_host?.live ?? null,
+            primitives: window.__scene?.stripped !== undefined
+              ? {
+                  stripped: String(window.__scene.stripped),
+                  formatted: String(window.__scene.formatted),
+                  replaced: String(window.__scene.replaced),
+                  parts: Array.from(window.__scene.parts, String),
+                  textLength: window.__scene.text_length,
+                  numberItem: window.__scene.number_item,
+                  numberReal: window.__scene.number_real,
+                  numberImag: window.__scene.number_imag,
+                  nativeFixed: window.__scene.native_fixed,
+                }
+              : null,
           })),
           null,
           2,
@@ -378,6 +431,28 @@ async function main() {
         Math.hypot(mid[0] - before[0], mid[1] - before[1]) > 0.02 &&
         Math.hypot(mid[0] - done.square[0], mid[1] - done.square[1]) > 0.02;
       assert(moved, `animation jumped: before=${before} mid=${mid} end=${done.square}`);
+    },
+  );
+
+  await runCase(
+    "Python methods on primitive strings and numbers see the sandbox shims",
+    "primitives",
+    async ({ state }) => {
+      const after = await state();
+      const p = after.primitives;
+      assert(p !== null, "primitive results are missing");
+      assert(p.stripped === "hi", `str.strip -> ${JSON.stringify(p.stripped)}`);
+      assert(p.formatted === "1.23", `f-string + rstrip -> ${JSON.stringify(p.formatted)}`);
+      assert(p.replaced === "a+b+c", `str.replace -> ${JSON.stringify(p.replaced)}`);
+      assert(
+        JSON.stringify(p.parts) === JSON.stringify(["a", "b"]),
+        `str.split -> ${JSON.stringify(p.parts)}`,
+      );
+      assert(p.textLength === 6, `str.length -> ${JSON.stringify(p.textLength)}`);
+      assert(p.numberItem === 5, `int.item() -> ${JSON.stringify(p.numberItem)}`);
+      assert(p.numberReal === 1.5, `float.real -> ${JSON.stringify(p.numberReal)}`);
+      assert(p.numberImag === 0, `float.imag -> ${JSON.stringify(p.numberImag)}`);
+      assert(p.nativeFixed === "1.23", `number.toFixed -> ${JSON.stringify(p.nativeFixed)}`);
     },
   );
 

@@ -6,7 +6,7 @@ import vm from "node:vm";
 
 import * as npReal from "numpy-ts";
 
-import { createRuntimeCore, installPythonShims } from "../dist/runtime_core.js";
+import { createRuntimeCore, installPythonShims, makePrimitiveAwareGetDot } from "../dist/runtime_core.js";
 
 class FakeNDArray {}
 const core = createRuntimeCore({
@@ -482,6 +482,56 @@ check("scalar shims bridge .item()/.real/.imag onto unboxed primitives", () => {
   assert.equal(true.real, 1);
   assert.equal(true.imag, 0);
   assert.equal((7n).item(), 7n);
+});
+
+check("ρσ_getdot reads primitive methods on the sandbox realm", () => {
+  // The browser runs translated code in an iframe whose String/Number/...
+  // prototypes carry installPythonShims; the host-realm `ρσ_getdot` closure
+  // boxes primitives with the host prototypes instead.  `makePrimitiveAwareGetDot`
+  // is what the sandbox uses to bridge that realm gap.
+  const sandbox = { console };
+  const context = vm.createContext(sandbox);
+  for (const name of ["Object", "Array", "String", "RegExp", "Number", "Boolean", "BigInt", "Symbol"]) {
+    sandbox[name] = vm.runInContext(name, context);
+  }
+  sandbox.ρσ_str = {
+    strip: (text) => String(text).trim(),
+    rstrip: (text, chars) => {
+      const strip = new Set(String(chars));
+      let out = String(text);
+      while (out.length > 0 && strip.has(out[out.length - 1])) out = out.slice(0, -1);
+      return out;
+    },
+    split: (text, sep) => String(text).split(sep),
+  };
+  installPythonShims(sandbox);
+  const runtime = core.buildRuntime();
+  const hostGetDot = runtime.globals.ρσ_getdot;
+  const getDot = makePrimitiveAwareGetDot(hostGetDot, {
+    string: sandbox.String.prototype,
+    number: sandbox.Number.prototype,
+    boolean: sandbox.Boolean.prototype,
+    bigint: sandbox.BigInt.prototype,
+    symbol: sandbox.Symbol.prototype,
+  });
+
+  // The regression: the raw host helper does not see the sandbox's prototype.
+  assert.equal(hostGetDot("x", "rstrip"), undefined);
+  // String methods are found and bound to their receiver.  This is the exact
+  // shape of the blog formatter: f"{val:.2f}".rstrip("0").rstrip(".").
+  assert.equal(getDot("  hi  ", "strip")(), "hi");
+  assert.equal(getDot("1.00", "rstrip")("0"), "1.");
+  assert.equal(getDot(getDot("1.00", "rstrip")("0"), "rstrip")("."), "1");
+  assert.deepEqual(getDot("a,b", "split")(","), ["a", "b"]);
+  // Scalar prototypes are just as realm-sensitive (.item()/.real/.imag).
+  assert.equal(getDot(5, "item")(), 5);
+  assert.equal(getDot(1.5, "real"), 1.5);
+  assert.equal(getDot(1.5, "imag"), 0);
+  assert.equal(getDot(true, "item")(), true);
+  assert.equal(getDot(7n, "item")(), 7n);
+  // Plain attributes and object lookups keep their previous behaviour.
+  assert.equal(getDot("abc", "length"), 3);
+  assert.equal(typeof getDot({a: 1}, "hasOwnProperty"), "function");
 });
 
 check("string replace/split shims delegate RegExp calls to native", () => {

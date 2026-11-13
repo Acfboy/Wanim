@@ -25,6 +25,7 @@ import { compilePython } from "./compiler.js";
 import {
   createRuntimeCore,
   installPythonShims,
+  makePrimitiveAwareGetDot,
   type PythonRuntime,
 } from "./runtime.js";
 import {
@@ -109,6 +110,21 @@ function createSandbox(runtime: PythonRuntime): Sandbox {
       return win.ρσ_str;
     },
   });
+  // `ρσ_getdot` was created in this (host) realm, so a primitive attribute
+  // read would use the host's String/Number/... prototypes instead of the
+  // sandbox prototypes `installPythonShims` just patched.  Route primitives
+  // through the sandbox realm: `f"{x:.2f}".rstrip("0")`, `n.item()` and
+  // `x.real`/`x.imag` must behave like Python inside translated code.
+  const hostGetDot = win.ρσ_getdot;
+  if (typeof hostGetDot === "function") {
+    win.ρσ_getdot = makePrimitiveAwareGetDot(hostGetDot, {
+      string: win.String?.prototype,
+      number: win.Number?.prototype,
+      boolean: win.Boolean?.prototype,
+      bigint: win.BigInt?.prototype,
+      symbol: win.Symbol?.prototype,
+    });
+  }
   return { frame, win, injected: runtime.globals };
 }
 

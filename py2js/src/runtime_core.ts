@@ -847,6 +847,77 @@ function isRegExpValue(value: Any): boolean {
   return Object.prototype.toString.call(value) === "[object RegExp]";
 }
 
+/** An attribute-read helper with the same contract as `ρσ_getdot`. */
+export type DotGetter = (obj: Any, name: string) => Any;
+
+/** The translated-code realm's prototypes for unboxed primitives. */
+export interface PrimitivePrototypes {
+  string?: Any;
+  number?: Any;
+  boolean?: Any;
+  bigint?: Any;
+  symbol?: Any;
+}
+
+/**
+ * Make `getDot` read primitive attributes through the translated-code realm's
+ * prototypes.
+ *
+ * `getDot` is created in the host realm.  Property access on a primitive boxes
+ * the value with the *current* realm's wrapper prototype (ECMAScript
+ * ToObject), so a host-realm `obj[name]` never sees the `String`/`Number`/
+ * `Boolean`/`BigInt` patches that `installPythonShims` puts on the iframe's
+ * prototypes.  Translated scenes run in that iframe: `" x ".strip` read
+ * through the host helper is `undefined` (and a generated call such as
+ * `f"{x:.2f}".rstrip("0")` dies with `ρσ_getdot(...) is not a function`),
+ * while the same expression evaluated in the sandbox works.
+ *
+ * Primitive reads are served here from the supplied prototypes, with methods
+ * bound to their receiver because generated code calls the returned function
+ * as a bare callee.  Objects and functions keep using `getDot`, whose
+ * Mobject, accessor and prototype logic is realm-independent.
+ */
+export function makePrimitiveAwareGetDot(
+  getDot: DotGetter,
+  prototypes: PrimitivePrototypes,
+): DotGetter {
+  const protoFor = (value: Any): Any => {
+    switch (typeof value) {
+      case "string": return prototypes.string;
+      case "number": return prototypes.number;
+      case "boolean": return prototypes.boolean;
+      case "bigint": return prototypes.bigint;
+      case "symbol": return prototypes.symbol;
+      default: return undefined;
+    }
+  };
+  return function primitiveAwareGetDot(obj: Any, name: string): Any {
+    const kind = typeof obj;
+    if (obj === null || obj === undefined || kind === "object" || kind === "function") {
+      return getDot(obj, name);
+    }
+    const proto = protoFor(obj);
+    if (proto === undefined || proto === null) return getDot(obj, name);
+    // `length` is an own property of the boxed String, not of the prototype
+    // (String.prototype.length is 0), so it cannot come from `proto`.
+    const value = kind === "string" && name === "length"
+      ? (obj as string).length
+      // `Reflect.get` with the primitive as receiver: a getter (`.real`,
+      // `.imag`) runs with the value as `this`, and a data property returns
+      // the realm's function without binding it.  The realm's prototype is
+      // authoritative: it carries the Python `replace`/`split`/... shims, so
+      // preferring a host-realm function here would lose Python semantics.
+      : Reflect.get(proto, name, obj);
+    if (typeof value !== "function") return value;
+    const bound = function (this: Any, ...args: Any[]): Any {
+      return (value as Any).apply(obj, args);
+    } as Any;
+    bound.__self__ = obj;
+    bound.__func__ = value;
+    return bound;
+  };
+}
+
 /**
  * Install Python string-method shims on the vm context's own String.prototype.
  * rapydscript exposes these on its `ρσ_str` function object (not on
