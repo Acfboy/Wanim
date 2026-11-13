@@ -236,6 +236,38 @@ describe("TwoViewPresentation", () => {
     await run;
   });
 
+  test("a 2D blueprint runs as the animation half even when it uses 3D fixed-in-frame helpers", async () => {
+    const host = new FakeHost();
+    let blueprints = 0;
+    let mobjectsAfterBlueprint = -1;
+    class FixedInFrame extends InteractiveScene {
+      blueprint(): void {
+        blueprints += 1;
+        this.add_fixed_in_frame_mobjects(new Circle(0.2));
+        mobjectsAfterBlueprint = this.mobjects.length;
+      }
+      construct(): void {}
+    }
+    const created = factory(host);
+    const controller = new TwoViewPresentation([FixedInFrame], {
+      host,
+      mode: "two-view",
+      createScene: created.create,
+    });
+    const run = controller.run();
+    await host.advance(4);
+
+    // The animation half silently replays the blueprint before the construct;
+    // a missing 2D helper used to reject here with
+    // `ρσ_getdot(...) is not a function`.
+    expect(blueprints).toBeGreaterThan(0);
+    expect(mobjectsAfterBlueprint).toBe(1);
+
+    controller.abort();
+    await host.advance(3);
+    await run;
+  });
+
   test("clear_stage hides the blueprint before the construct but keeps control values", async () => {
     const host = new FakeHost();
     let visibleMobjects = -1;
