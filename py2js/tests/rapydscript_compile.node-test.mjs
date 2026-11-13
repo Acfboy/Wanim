@@ -271,6 +271,43 @@ await check("dict.get, abs, sum and reversed use the __wan_* helpers", async () 
   assert.deepEqual(lines, ["1", "5", "3", "6", "[3, 2, 1]"]);
 });
 
+await check("max/min key= return the element, not the key", async () => {
+  // CPython's max(iterable, key=f) compares f(item) but returns the original
+  // item.  rapydscript's baselib replaced the sequence with its key values
+  // before selecting, so `far = max(q, key=...)` produced the score (e.g.
+  // 25.25) and the subsequent `R(*far)` silently became [0, 0, 0].
+  const lines = await runPython(
+    [
+      "q = [(0.0, 0.0), (1.0, 2.0), (2.0, 5.0)]",
+      "far = max(q, key=lambda p: (p[0] - q[0][0]) ** 2 + (p[1] - q[0][1]) ** 2)",
+      "near = min(q, key=lambda p: p[0])",
+      "print(far[0], far[1])",
+      "print(near[0], near[1])",
+      "print(max([1, 5, 3], key=lambda x: -x))",
+      "print(min([1, 5, 3], key=lambda x: -x))",
+      "print(max(1, 5, 3, key=lambda x: -x))",
+      "print(min(1, 5, 3, key=lambda x: -x))",
+      "print(max(range(5), key=lambda x: -x))",
+      "print(max([1, 2], key=None))",
+      "print(min([3, 1, 2], key=None))",
+      "print(max([1, 5, 3]), min(4, 2, 8))",
+      "",
+    ].join("\n"),
+  );
+  assert.deepEqual(lines, [
+    "2 5",
+    "0 0",
+    "1",
+    "5",
+    "1",
+    "5",
+    "0",
+    "2",
+    "1",
+    "5 2",
+  ]);
+});
+
 await check("builtin rewrites respect module-level shadowing", async () => {
   const js = await compilePython("def sum(xs):\n    return 42\nprint(sum([1]))\n");
   assert.ok(!js.includes("__wan_sum"));
