@@ -85,6 +85,21 @@ sandbox.__wan_setitem = (obj, ...args) => {
   return value;
 };
 
+// `operator_overloading` routes attribute reads through ρσ_getdot (the real
+// wanim runtime binds prototype methods to their instance); this minimal
+// version is enough for the reserved-word attribute regression test below.
+sandbox.ρσ_op_add = (a, b) => a + b;
+sandbox.ρσ_getdot = (obj, name) => {
+  const value = obj[name];
+  if (
+    typeof value === "function" &&
+    !Object.prototype.hasOwnProperty.call(obj, name)
+  ) {
+    return value.bind(obj);
+  }
+  return value;
+};
+
 async function compilePython(source, extraOptions = {}) {
   return sandbox.RapydScript.compile(source, "test.py", {
     bare: false,
@@ -366,6 +381,43 @@ await check("reserved-word identifiers are renamed", async () => {
     ].join("\n"),
   );
   assert.deepEqual(lines, ["5", "9"]);
+});
+
+await check("reserved-word methods and attributes use the renamed slot", async () => {
+  // A method declared under a JavaScript reserved word is stored as
+  // `<name>_modified` (see token_as_symbol); attribute reads used the raw
+  // spelling and looked up a missing property, so `self.switch()` failed with
+  // "ρσ_getdot(...) is not a function".
+  const source = [
+    "class T:",
+    "    def switch(self, v):",
+    "        self.i = v",
+    "    def case(self, v):",
+    "        self.j = v",
+    "    def default(self):",
+    "        return self.i + self.j",
+    "    def new(self, v):",
+    "        self.k = v",
+    "    def construct(self):",
+    "        self.i = 0",
+    "        self.switch(1)",
+    "        self.case(2)",
+    "        self.new(3)",
+    "        self.switch_attr = 6",
+    "        print(self.default(), self.k, self.switch_attr)",
+    "t = T()",
+    "t.construct()",
+    "",
+  ].join("\n");
+  const js = await compilePython(source, { operator_overloading: true });
+  assert.match(js, /T\.prototype\.switch_modified = function switch_modified/);
+  assert.match(js, /T\.prototype\.case_modified/);
+  assert.match(js, /T\.prototype\.default_modified/);
+  assert.match(js, /T\.prototype\.new_modified/);
+  assert.match(js, /ρσ_getdot\(self, "switch_modified"\)\(1\)/);
+  assert.doesNotMatch(js, /ρσ_getdot\(self, "switch"\)/);
+  const lines = await runPython(source, { operator_overloading: true });
+  assert.deepEqual(lines, ["3 3 6"]);
 });
 
 await check("reserved words are accepted as parameter names", async () => {
