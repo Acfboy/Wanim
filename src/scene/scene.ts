@@ -516,6 +516,39 @@ export class Scene {
     }
   }
 
+  /**
+   * 2D counterparts of the `ThreeDScene` fixed-in-frame helpers.
+   *
+   * Every mobject in a 2D scene is already fixed in the frame and faces the
+   * camera, so adding it is all that is needed; `ThreeDScene` and
+   * `InteractiveThreeDScene` override these to also register the mobject with
+   * the 3D camera.  Providing them on the base scene keeps scene code that
+   * was written for the 3D helper (notably interactive blueprints, which may
+   * be replayed as the animation half) runnable on a plain 2D scene instead
+   * of failing with a missing-method `TypeError`.
+   */
+  add_fixed_in_frame_mobjects(...mobjects: Mobject[]): void {
+    this.add(...mobjects);
+  }
+
+  add_fixed_orientation_mobjects(...args: Array<Mobject | Record<string, unknown>>): void {
+    // Python takes **kwargs alongside *mobjects; ignore an optional trailing
+    // plain-object kwargs bag, matching `ThreeDScene`.
+    const last = args[args.length - 1];
+    const mobjects = last !== undefined && !(last instanceof Mobject) && typeof last === "object" && !Array.isArray(last)
+      ? (args.slice(0, -1) as Mobject[])
+      : (args as Mobject[]);
+    this.add(...mobjects);
+  }
+
+  /**
+   * No-ops on a 2D scene: there is no per-camera fixed list to unregister
+   * from, and (as in `ThreeDScene`) the mobject staying on stage is expected.
+   */
+  remove_fixed_in_frame_mobjects(..._mobjects: Mobject[]): void {}
+
+  remove_fixed_orientation_mobjects(..._mobjects: Mobject[]): void {}
+
   remove(...mobjects: Array<Mobject | Iterable<Mobject>>): this {
     const flat = flattenSceneMobjects(mobjects);
     if (config.renderer === RendererType.OPENGL) {

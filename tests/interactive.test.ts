@@ -1367,3 +1367,27 @@ describe("InputDecimalTable", () => {
     }
   });
 });
+
+describe("InteractiveScene 2D fixed-in-frame helpers", () => {
+  test("add_fixed_in_frame_mobjects works without a 3D camera", () => {
+    // Courseware blueprints written for an `InteractiveThreeDScene`-style
+    // helper also run in a plain 2D InteractiveScene when the blueprint is
+    // replayed as the animation half.  In 2D every mobject is already fixed
+    // in the frame, so the helper only has to add it.
+    const scene = new InteractiveScene();
+    const circle = new Circle(0.2);
+    scene.add_fixed_in_frame_mobjects(circle);
+    expect(scene.mobjects).toContain(circle);
+
+    const arrow = new Arrow([0, 0, 0], [1, 0, 0]);
+    scene.add_fixed_orientation_mobjects(arrow);
+    expect(scene.mobjects).toContain(arrow);
+
+    // 2D has nothing to unregister, and the 3D spelling keeps the mobject on
+    // stage too (ThreeDScene removes it from the camera only).
+    scene.remove_fixed_in_frame_mobjects(circle);
+    scene.remove_fixed_orientation_mobjects(arrow);
+    expect(scene.mobjects).toContain(circle);
+    expect(scene.mobjects).toContain(arrow);
+  });
+});
