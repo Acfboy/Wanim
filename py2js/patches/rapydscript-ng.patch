@@ -1301,7 +1301,21 @@ index 5533155..0acacfd 100644
                  else:
                      tmp = [init]
                  init = new AST_Array({
-@@ -1418,6 +1462,7 @@ def create_parser_ctx(
+@@ -1389,7 +1436,12 @@ def create_parser_ctx(
+     async def function_(in_class, is_expression, is_async=False):
++        # NOTE (wanim): `new`/`do`/`typeof`/`void`/`instanceof` tokenize as
++        # keywords/operators but are valid Python identifiers; under
++        # python_extensions they are accepted as function/method names and
++        # renamed like other reserved words (so `def switch`/`def new` become
++        # `switch_modified`/`new_modified` in the emitted JS).
+         name = as_symbol(
+             AST_SymbolDefun if in_class else AST_SymbolLambda
+-        ) if is_('name') else None
++        ) if is_js_identifier_token(S.token) else None
+         if in_class and not name:
+             croak('Cannot use anonymous function as class methods')
+         is_anonymous = not name
+@@ -1418,6 +1470,7 @@ def create_parser_ctx(
          ctor = AST_Method if in_class else AST_Function
          return_annotation = None
          is_generator = v'[]'
@@ -2387,19 +2401,20 @@ index 5533155..0acacfd 100644
  
      async def get_attr(expr, allow_calls):
          next()
-@@ -2514,6 +3232,12 @@ def create_parser_ctx(
+@@ -2511,6 +3237,13 @@ def create_parser_ctx(
+         prop = as_name()
++        # NOTE (wanim): attribute names live in the same namespace as the
++        # symbols above: a method/class variable declared under a JavaScript
++        # reserved word is defined as `<name>_modified`, so `obj.<name>` has
++        # to read/write (and `ρσ_getdot` has to look up) the same spelling.
++        # Without this `self.switch()` looked up "switch" while the method was
++        # stored as `switch_modified`, failing with "not a function".
++        prop = mangle_reserved_name(prop)
+         c = get_class_in_scope(expr)
+         if c:
              classvars = c.provisional_classvars if c.processing else c.classvars
              if classvars and v'classvars[prop]':
                  prop = 'prototype.' + prop
-+            elif classvars and options.python_extensions:
-+                # A class variable declared under a JavaScript reserved word
-+                # was renamed; `self.default` must read the renamed slot.
-+                mangled = mangle_reserved_name(prop)
-+                if mangled is not prop and v'classvars[mangled]':
-+                    prop = 'prototype.' + mangled
- 
-         return await subscripts(new AST_Dot({
-             'start': expr.start,
 @@ -2568,6 +3292,19 @@ def create_parser_ctx(
  
      async def maybe_unary(allow_calls):
