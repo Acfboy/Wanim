@@ -1200,8 +1200,23 @@ export class Switch extends VGroup implements InteractiveControl {
 }
 
 export interface ChipOptions {
-  /** Initial selected state. Defaults to `false`. */
+  /**
+   * Toggle mode: initial selected state. Ignored in choice mode (use
+   * `init_index`). Defaults to `false`.
+   */
   value?: boolean;
+  /**
+   * Choice mode: the labels of the choices. When given, the chip becomes a
+   * selector that displays the current choice and advances to the next one on
+   * click instead of toggling a boolean. Read/write the selection with
+   * `get_index()` / `set_index()`. Defaults to `null` (a boolean toggle chip).
+   */
+  choices?: readonly string[] | null;
+  /**
+   * Choice mode: zero-based index of the initially selected choice. Defaults
+   * to `0`. Out-of-range values raise `IndexError`.
+   */
+  init_index?: number;
   /** Accent colour: the label colour and, when selected, the border/fill tint. */
   color?: ParsableManimColor;
   /** Chip height in world units. Defaults to `0.52`. */
@@ -1221,10 +1236,18 @@ export interface ChipOptions {
 }
 
 /**
- * A tag-like toggle chip: a rounded box with a centred label and a trailing
- * `×` (shown in every state, like the original explorable-video tag rows).
- * Clicking anywhere on the chip flips its boolean value; selected chips get an
- * accent-tinted fill, border and label.
+ * A tag-like chip: a rounded box with a centred label and a trailing `×`
+ * (shown in every state, like the original explorable-video tag rows).
+ *
+ * A plain `Chip(label, value=...)` is a boolean toggle: clicking anywhere on
+ * the chip flips its value and selected chips get an accent-tinted fill, border
+ * and label.
+ *
+ * A `Chip(choices=[...], init_index=...)` is a choice selector: it shows the
+ * currently selected choice, clicking advances to the next one (wrapping), and
+ * `get_index()` / `set_index()` read and write the selection. `get_value()` /
+ * `set_value()` accept the index in this mode too, so the player can remember
+ * and restore the selection.
  */
 export class Chip extends VGroup implements InteractiveControl {
   readonly [INTERACTIVE_CONTROL] = true;
@@ -1235,9 +1258,16 @@ export class Chip extends VGroup implements InteractiveControl {
   unselected_fill: ParsableManimColor;
   unselected_stroke: ParsableManimColor;
   stroke_width: number;
+  /** Choice labels in choice mode, `null` for a boolean toggle chip. */
+  readonly choices: readonly string[] | null;
   /** Listeners registered through {@link Chip.on_input}. */
   input_listeners: InputListener[] = [];
   private _value: boolean;
+  private _index = 0;
+  private readonly _font_size: number;
+  private readonly _gap: number;
+  private readonly _base_box_width: number;
+  private readonly _base_box_height: number;
 
   constructor(
     label: string | (ChipOptions & { label?: string }) = "",
@@ -1250,6 +1280,8 @@ export class Chip extends VGroup implements InteractiveControl {
     const positionalLabel = isPlainOptionsBag(label) ? undefined : (label as string);
     const {
       value = false,
+      choices = null,
+      init_index = 0,
       color = WHITE,
       height = 0.52,
       font_size = 24,
@@ -1259,17 +1291,41 @@ export class Chip extends VGroup implements InteractiveControl {
       stroke_color = GREY_C,
       stroke_width = 1.5,
     } = bag;
-    const text = bag.label ?? positionalLabel ?? "";
-    this._value = value;
+    const choiceList = choices === null ? null : [...choices];
+    if (choiceList !== null) {
+      if (choiceList.length === 0) {
+        const error = new Error("Chip requires at least one choice.");
+        error.name = "ValueError";
+        throw error;
+      }
+      for (const choice of choiceList) {
+        if (typeof choice !== "string") {
+          const error = new Error("Chip choices must be strings.");
+          error.name = "TypeError";
+          throw error;
+        }
+      }
+    }
+    this.choices = choiceList;
+    this._value = Boolean(value);
+    this._index = choiceList === null ? 0 : normalizeChipIndex(init_index, choiceList.length);
+    this._font_size = font_size;
+    this._gap = padding * 0.5;
     this.accent_color = color;
     this.unselected_fill = fill_color;
     this.unselected_stroke = stroke_color;
     this.stroke_width = stroke_width;
 
+    const text = choiceList === null
+      ? (bag.label ?? positionalLabel ?? "")
+      : choiceList[this._index]!;
     this.label = new Text(text, { font_size, color });
     this.cross = new Text("×", { font_size: font_size * 0.9, color: GREY_B });
-    const gap = padding * 0.5;
-    const contentWidth = this.label.get_width() + gap + this.cross.get_width();
+    // Size the box for the widest choice so cycling never overflows it.
+    const widest = choiceList === null
+      ? this.label.get_width()
+      : Math.max(...choiceList.map((choice) => new Text(choice, { font_size, color }).get_width()));
+    const contentWidth = widest + this._gap + this.cross.get_width();
     this.box = new RoundedRectangle({
       width: contentWidth + 2 * padding,
       height,
@@ -1278,24 +1334,74 @@ export class Chip extends VGroup implements InteractiveControl {
     });
     this.box.set_fill(fill_color, 1);
     this.box.set_stroke(stroke_color, stroke_width);
-    this.label.move_to(this.box.get_center());
-    this.label.shift([-(this.cross.get_width() + gap) / 2, 0, 0]);
-    this.cross.next_to(this.label, RIGHT, gap);
+    this._base_box_width = this.box.get_width();
+    this._base_box_height = this.box.get_height();
     this.add(this.box, this.label, this.cross);
+    this._layout();
     this._apply_state();
   }
 
-  get_value(): boolean {
-    return this._value;
+  get_value(): boolean | number {
+    return this.choices === null ? this._value : this._index;
   }
 
-  set_value(value: boolean): this {
+  set_value(value: boolean | number | string): this {
+    if (this.choices !== null) {
+      if (typeof value === "number") return this.set_index(value);
+      if (typeof value === "string") {
+        const index = this.choices.indexOf(value);
+        if (index < 0) {
+          const error = new Error(
+            `Chip choice ${JSON.stringify(value)} is not one of ${JSON.stringify(this.choices)}.`,
+          );
+          error.name = "ValueError";
+          throw error;
+        }
+        return this.set_index(index);
+      }
+      const error = new Error(
+        "Choice Chip.set_value() expects an index or a choice label; use set_index().",
+      );
+      error.name = "TypeError";
+      throw error;
+    }
     this._value = Boolean(value);
     this._apply_state();
     return this;
   }
 
+  /**
+   * Choice mode: the selected index. Toggle chips have no index, so this
+   * raises `ValueError` there; read `get_value()` instead.
+   */
+  get_index(): number {
+    if (this.choices === null) {
+      const error = new Error(
+        "Chip.get_index() requires a chip constructed with choices; use get_value() for a toggle chip.",
+      );
+      error.name = "ValueError";
+      throw error;
+    }
+    return this._index;
+  }
+
+  /** Choice mode: select `index` (0-based) without firing `on_input`. */
+  set_index(index: number): this {
+    if (this.choices === null) {
+      const error = new Error("Chip.set_index() requires a chip constructed with choices.");
+      error.name = "ValueError";
+      throw error;
+    }
+    this._index = normalizeChipIndex(index, this.choices.length);
+    this._show_choice(this._index);
+    this._apply_state();
+    return this;
+  }
+
   toggle(): this {
+    if (this.choices !== null) {
+      return this.set_index((this._index + 1) % this.choices.length);
+    }
     return this.set_value(!this._value);
   }
 
@@ -1329,23 +1435,66 @@ export class Chip extends VGroup implements InteractiveControl {
   }
 
   on_press(_point: readonly number[], _context: InteractiveContext): void {
-    const previous = this._value;
+    const previous = this.get_value();
     this.toggle();
-    emitInput(this, this.input_listeners, previous, this._value);
+    emitInput(this, this.input_listeners, previous, this.get_value());
   }
 
   on_drag(_point: readonly number[], _context: InteractiveContext): void {}
 
   on_release(): void {}
 
+  /** Replace the visible label with the selected choice and re-centre it. */
+  private _show_choice(index: number): void {
+    const choices = this.choices;
+    if (choices === null) return;
+    const text = choices[index]!;
+    if (this.label.original_text === text && this.label.text === text) return;
+    const next = new Text(text, { font_size: this._font_size, color: this.accent_color });
+    // The group may have been scaled or stretched after construction: carry
+    // that transform onto the freshly built label (which is otherwise created
+    // at the original font scale).
+    const scaleX = this._base_box_width === 0 ? 1 : this.box.get_width() / this._base_box_width;
+    const scaleY = this._base_box_height === 0 ? 1 : this.box.get_height() / this._base_box_height;
+    if (scaleX !== 1 || scaleY !== 1) next.scale([scaleX, scaleY, 1]);
+    this.label.become(next);
+    this.label.text = next.text;
+    this.label.original_text = next.original_text;
+    this.label.initial_height = next.initial_height;
+    this.label.chars = new VGroup(...(this.label.submobjects as VMobject[]));
+    this._layout();
+  }
+
+  /** Centre the label inside the box and place the trailing `×` after it. */
+  private _layout(): void {
+    const center = this.box.get_center();
+    const scaleX = this._base_box_width === 0 ? 1 : this.box.get_width() / this._base_box_width;
+    const gap = this._gap * scaleX;
+    this.label.move_to(center);
+    this.label.shift([-(this.cross.get_width() + gap) / 2, 0, 0]);
+    this.cross.next_to(this.label, RIGHT, gap);
+  }
+
   private _apply_state(): void {
-    const on = this._value;
+    const on = this.choices !== null || this._value;
     const accent = new ManimColor(this.accent_color);
     this.box.set_fill(on ? interpolate_color(new ManimColor(BLACK), accent, 0.18) : this.unselected_fill, 1);
     this.box.set_stroke(on ? this.accent_color : this.unselected_stroke, this.stroke_width);
     this.label.set_color(on ? this.accent_color : GREY_B);
     this.cross.set_color(on ? this.accent_color : this.unselected_stroke);
   }
+}
+
+/** Validate a choice-mode index, raising Python's `IndexError` spelling. */
+function normalizeChipIndex(index: number, count: number): number {
+  if (!Number.isInteger(index) || index < 0 || index >= count) {
+    const error = new Error(
+      `Chip index ${String(index)} is out of range for ${count} choice${count === 1 ? "" : "s"}.`,
+    );
+    error.name = "IndexError";
+    throw error;
+  }
+  return index;
 }
 
 export interface InputDecimalNumberOptions extends DecimalNumberOptions {
