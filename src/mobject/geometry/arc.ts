@@ -3,6 +3,8 @@ import { DEFAULT_ARROW_TIP_LENGTH, DEFAULT_DOT_RADIUS, LEFT, ORIGIN, OUT, PI, RI
 import { linspace, isNDArray, norm, pointAt, pointRows, subtractPoints } from "../../utils/arrays.js";
 import { adjacent_pairs } from "../../utils/iterables.js";
 import {
+  _cross_flat,
+  _normalize_flat,
   angle_between_vectors,
   angle_of_vector,
   cartesian_to_spherical,
@@ -325,8 +327,40 @@ export class TipableVMobject extends VMobject {
       tip.rotate(-(angles[2] ?? 0) + PI / 2, axis);
       this._init_positioning_axis = axis;
     }
-    const tip_point = pointRows(tip.tip_point, this.dim)[0] ?? [0, 0, 0];
-    tip.shift(subtractPoints(anchor, tip_point, this.dim));
+    // The vertical rotation above only runs on a tipable's first placement.
+    // A retarget can still leave the tip out of the new segment's plane (e.g.
+    // an Arrow first placed in the plane, then pointed at a tilted 3D
+    // vector): its base would leave the line and the shaft would be
+    // re-spanned to that non-collinear point. Rotate the tip's own axis
+    // (`base -> tip_point`) onto the segment direction to correct any
+    // residual tilt before translating the tip point onto the anchor.
+    const tipPointBefore = pointRows(tip.tip_point, this.dim)[0] ?? [0, 0, 0];
+    const baseBefore = pointRows(tip.base, this.dim)[0] ?? [0, 0, 0];
+    const tipAxis = subtractPoints(tipPointBefore, baseBefore, this.dim);
+    // From the handle toward the anchor, i.e. the direction the tip points.
+    const targetAxis = subtractPoints(anchor, handle, this.dim);
+    if (norm(tipAxis) > 0 && norm(targetAxis) > 0) {
+      const residualAngle = angle_between_vectors(tipAxis, targetAxis);
+      if (residualAngle > 1e-9) {
+        const rotationAxis = _cross_flat(tipAxis, targetAxis);
+        if (norm(rotationAxis) > 1e-12) {
+          tip.rotate(residualAngle, _normalize_flat(rotationAxis), tipPointBefore);
+        } else {
+          // Antiparallel: any perpendicular axis gives the half turn.
+          const reference = Math.abs(tipAxis[2] ?? 0) < 0.9 ? [0, 0, 1] : [1, 0, 0];
+          tip.rotate(PI, _normalize_flat(_cross_flat(tipAxis, reference)), tipPointBefore);
+        }
+      }
+    }
+    const tipPoint = pointRows(tip.tip_point, this.dim)[0] ?? [0, 0, 0];
+    tip.shift(subtractPoints(anchor, tipPoint, this.dim));
+    // The 2D fast path above records the positioned base for
+    // `reset_endpoints_based_on_tip`; the out-of-plane path must do the same.
+    // Otherwise the cache still holds the base from an earlier 2D placement
+    // and the shaft is re-spanned to that stale point (e.g. an Arrow built
+    // along +x and retargeted to a tilted 3D vector kept its +x shaft while
+    // only the tip moved).
+    TIP_POSITIONED_BASE.set(tip, pointRows(tip.base, this.dim)[0] ?? [0, 0, 0]);
     return tip;
   }
 
