@@ -441,7 +441,10 @@ export class Arrow extends Line {
     let merged: ArrowOptions = { ...options };
     if (isPlainOptionsBag(startOrOptions)) {
       const bag = { ...(startOrOptions as ArrowOptions & { start?: LineEndpoint; end?: LineEndpoint }) };
-      if (bag.start !== undefined) start = bag.start;
+      // A keyword-only call such as `Arrow(color=RED)` must keep the
+      // positional defaults; without this the options bag itself would be
+      // used as the start point and every coordinate became NaN.
+      start = bag.start !== undefined ? bag.start : [...LEFT];
       if (bag.end !== undefined) resolvedEnd = bag.end;
       delete bag.start;
       delete bag.end;
@@ -665,7 +668,7 @@ export class DoubleArrow extends Arrow {
     let merged: DoubleArrowOptions = { ...options };
     if (isPlainOptionsBag(startOrOptions)) {
       const bag = { ...(startOrOptions as DoubleArrowOptions & { start?: LineEndpoint; end?: LineEndpoint }) };
-      if (bag.start !== undefined) start = bag.start;
+      start = bag.start !== undefined ? bag.start : [...LEFT];
       if (bag.end !== undefined) resolvedEnd = bag.end;
       delete bag.start;
       delete bag.end;

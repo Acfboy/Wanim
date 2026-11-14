@@ -137,6 +137,9 @@ describe("geometry options-bag matches positional construction", () => {
       new Arrow([0, 0, 0], [1, 1, 0], 0.1),
       new Arrow({ start: [0, 0, 0], end: [1, 1, 0], buff: 0.1 }),
     );
+    // Keyword-only options (a very common Python call) must keep the
+    // positional defaults instead of using the options bag as the start.
+    expectSamePoints(new Arrow({ buff: 0 }), new Arrow([-1, 0, 0], [1, 0, 0], 0));
   });
 
   it("DashedLine", () => {
@@ -151,6 +154,7 @@ describe("geometry options-bag matches positional construction", () => {
       new DoubleArrow([0, 0, 0], [1, 1, 0]),
       new DoubleArrow({ start: [0, 0, 0], end: [1, 1, 0] }),
     );
+    expectSamePoints(new DoubleArrow({ buff: 0 }), new DoubleArrow([-1, 0, 0], [1, 0, 0], 0));
   });
 
   it("ArrowTriangleTip", () => {
