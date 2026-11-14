@@ -1,8 +1,13 @@
 import { describe, expect, test } from "vitest";
 import { DraggablePoint, isInteractiveControl } from "../src/interactive/controls.js";
+import { Dot } from "../src/mobject/geometry/arc.js";
 import type { Arrow } from "../src/mobject/geometry/line.js";
 import { InteractiveLinearTransformationScene } from "../src/scene/interactive_linear_transformation_scene.js";
 import { BLUE } from "../src/utils/color/index.js";
+// NOTE: keep this after the scene import: `animation.ts` and `mobject.ts` form
+// an import cycle, and evaluating `animation.ts` first leaves `Animation`
+// undefined when `mobject.ts` defines `_MethodAnimation extends Animation`.
+import { Animation } from "../src/animation/animation.js";
 
 function rows(value: unknown): number[][] {
   const raw = (value as { toArray?: () => unknown }).toArray?.() ?? value;
@@ -182,6 +187,64 @@ describe("InteractiveLinearTransformationScene", () => {
     expect(scene.get_matrix()[0]![1]).toBeCloseTo(-1 / 6, 10);
     expect(scene.get_matrix()[1]![0]).toBeCloseTo(0, 10);
     expect(scene.get_matrix()[1]![1]).toBeCloseTo(1 / 3, 10);
+  });
+
+  test("foreground mobjects stay pinned after a play/wait updates moving_mobjects", async () => {
+    const scene = new InteractiveLinearTransformationScene();
+    scene.setup();
+    (scene as unknown as { _phaseKind: string })._phaseKind = "construct";
+    const pinned = new Dot([2, 1, 0]);
+    scene.add_foreground_mobject(pinned);
+
+    // A real `self.play(...)` / `self.wait(...)` runs `begin_animations`,
+    // which rebuilds `moving_mobjects` for static-frame caching and counts
+    // every foreground mobject as moving. `apply_matrix` must not reuse that
+    // list to decide which mobjects to transform.
+    scene.animations = [new Animation(pinned)];
+    scene.add_mobjects_from_animations(scene.animations);
+    scene.begin_animations();
+    expect(scene.moving_mobjects).toContain(pinned);
+
+    await scene.apply_matrix(
+      [
+        [1, 1],
+        [0, 1],
+      ],
+      { run_time: 0.01 },
+    );
+    const center = rows(pinned.get_center())[0]!;
+    expect(center[0]).toBeCloseTo(2, 10);
+    expect(center[1]).toBeCloseTo(1, 10);
+  });
+
+  test("registered movers follow the matrix while foreground stays pinned", async () => {
+    const scene = new InteractiveLinearTransformationScene();
+    scene.setup();
+    (scene as unknown as { _phaseKind: string })._phaseKind = "construct";
+    const mover = new Dot([0, 1, 0]);
+    scene.add_moving_mobject(mover);
+    const pinned = new Dot([2, 1, 0]);
+    scene.add_foreground_mobject(pinned);
+
+    // Same renderer bookkeeping as the previous test: the foreground object
+    // must not join the registered movers.
+    scene.animations = [new Animation(pinned)];
+    scene.add_mobjects_from_animations(scene.animations);
+    scene.begin_animations();
+
+    await scene.apply_matrix(
+      [
+        [1, 1],
+        [0, 1],
+      ],
+      { run_time: 0.01 },
+    );
+    const moved = rows(mover.get_center())[0]!;
+    expect(moved[0]).toBeCloseTo(1, 6);
+    expect(moved[1]).toBeCloseTo(1, 6);
+    const fixed = rows(pinned.get_center())[0]!;
+    expect(fixed[0]).toBeCloseTo(2, 10);
+    expect(fixed[1]).toBeCloseTo(1, 10);
   });
 
   test("presentation_reset returns to the initial matrix and rebuilds geometry", () => {

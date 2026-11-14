@@ -184,6 +184,15 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
 
   private _transformable_snapshots = new Map<Mobject, TransformableSnapshot>();
   private _plain_vectors: PlainVectorRecord[] = [];
+  /**
+   * Mobjects explicitly registered through `add_moving_mobject`. Kept apart
+   * from `Scene.moving_mobjects`: `Scene.play` (via `begin_animations`)
+   * overwrites that shared list with the frame's moving set for static-frame
+   * caching, and that set includes every foreground mobject. Reading the
+   * shared list here would make pinned foreground objects (titles, formulas,
+   * read-outs) follow the matrix during the animated `construct` path.
+   */
+  private _registered_moving_mobjects: Array<Mobject & { target?: Mobject | null }> = [];
   /** The matrix a restart returns to (the constructor's initial value). */
   private _initial_matrix: number[][] = identity2x2();
 
@@ -493,6 +502,7 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
     this.has_already_setup = false;
     this._transformable_snapshots.clear();
     this._plain_vectors = [];
+    this._registered_moving_mobjects = [];
     this.matrix = this._initial_matrix.map((row) => [...row]);
   }
 
@@ -502,6 +512,12 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
     this._add_special(this.background_mobjects, mobjects);
   }
 
+  /**
+   * Add a mobject that stays fixed while the matrix changes and is drawn on
+   * top (mirrors `LinearTransformationScene`). Plain additions are not
+   * transformed either; use this when the fixed object must also stay above
+   * the grid and every other mobject.
+   */
   // @ts-expect-error -- mirrors Python `# type: ignore[override]`: variadic void intentionally narrows Scene.add_foreground_mobject
   add_foreground_mobject(...mobjects: Mobject[]): void {
     this._add_special(this.foreground_mobjects, mobjects);
@@ -524,6 +540,9 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
     target_mobject: Mobject | null = null,
   ): void {
     mobject.target = target_mobject;
+    if (!this._registered_moving_mobjects.includes(mobject)) {
+      this._registered_moving_mobjects.push(mobject);
+    }
     this._add_special(this.moving_mobjects, [mobject]);
     this._snapshot_transformable(mobject);
     this._apply_snapshot(mobject);
@@ -667,10 +686,19 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
   }
 
   get_moving_mobject_movement(func: MappingFunction): Transform {
-    return LinearTransformationScene.prototype.get_moving_mobject_movement.call(
-      this as unknown as LinearTransformationScene,
-      func,
-    );
+    // NOTE: do not delegate to `LinearTransformationScene`: that implementation
+    // iterates `this.moving_mobjects`, which `Scene.play` overwrites with the
+    // frame's moving set (foreground mobjects included) for static-frame
+    // caching. Only objects registered through `add_moving_mobject` may move.
+    for (const mobject of this._registered_moving_mobjects) {
+      if (mobject.target === null || mobject.target === undefined) {
+        mobject.target = mobject.copy();
+      }
+      const center: number[] = pointRows(mobject.get_center(), 3)[0] ?? [0, 0, 0];
+      const target_point = func(center);
+      (mobject.target as Mobject).move_to(target_point);
+    }
+    return this.get_piece_movement(this._registered_moving_mobjects);
   }
 
   get_vector_movement(func: MappingFunction): Transform {
@@ -805,7 +833,7 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
       const newStart = pointRows(func(rawStart), 3)[0] ?? [0, 0, 0];
       v.put_start_and_end_on(newStart, newEnd);
     }
-    for (const m of this.moving_mobjects as Array<Mobject>) {
+    for (const m of this._registered_moving_mobjects) {
       const center = pointRows(m.get_center(), 3)[0] ?? [0, 0, 0];
       m.move_to(pointRows(func(center), 3)[0] ?? [0, 0, 0]);
     }
@@ -845,7 +873,7 @@ export class InteractiveLinearTransformationScene extends InteractiveScene {
   private _rebase(): void {
     this._transformable_snapshots.clear();
     for (const mobject of this.transformable_mobjects) this._snapshot_transformable(mobject);
-    for (const mobject of this.moving_mobjects) this._snapshot_transformable(mobject);
+    for (const mobject of this._registered_moving_mobjects) this._snapshot_transformable(mobject);
     this.matrix = identity2x2();
   }
 }
