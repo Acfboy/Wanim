@@ -2424,6 +2424,19 @@ export class Mobject {
     return this.match_updaters(other);
   }
 
+  /**
+   * Whether an animation may suspend this mobject's own updaters while it
+   * plays (see `Animation.suspend_mobject_updating`).
+   *
+   * `ValueTracker` overrides this to return false: an `.animate` call drives
+   * the tracker's numeric value, so updaters reacting to `get_value()` must
+   * keep running on every interpolated frame instead of being replaced by the
+   * endpoint values of the animation's internal copies.
+   */
+  _should_suspend_updating_in_animation(): boolean {
+    return true;
+  }
+
   suspend_updating(recursive = true): this {
     this.updating_suspended = true;
     if (recursive) for (const submob of this.submobjects) submob.suspend_updating(recursive);
