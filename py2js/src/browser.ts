@@ -228,6 +228,13 @@ export interface RunPythonOptions {
    * the presentation).
    */
   sceneName?: string;
+  /**
+   * Optional scene name: start the presentation at that scene while keeping
+   * every following scene, in source declaration order.  Unlike `sceneName`
+   * this does not drop the rest of the file, so the scenes after the edited
+   * one still play.  `sceneName` wins when both are given.
+   */
+  startSceneName?: string;
   /** Called with each scene's name as it becomes active. */
   onScene?: (name: string) => void;
   /**
@@ -310,6 +317,17 @@ export async function runPythonOnCanvas(
         );
       }
       selected = wanted;
+    } else if (options.startSceneName !== undefined && options.startSceneName !== "") {
+      // Keep the changed scene and everything after it: the host uses this to
+      // replay an edit without restarting the earlier scenes, while the rest
+      // of the presentation still plays in declaration order.
+      const start = selected.findIndex(([name]) => name === options.startSceneName);
+      if (start < 0) {
+        throw new Error(
+          `Scene '${options.startSceneName}' not found. Available: ${selected.map(([name]) => name).join(", ")}`,
+        );
+      }
+      selected = selected.slice(start);
     }
     const sceneClasses = selected.map(([, sceneClass]) => sceneClass);
     const sceneNames = selected.map(([name]) => name);
