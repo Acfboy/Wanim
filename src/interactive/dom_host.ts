@@ -12,6 +12,8 @@
  *  - `InputDecimalNumber` editing opens a transparent `<textarea>` laid exactly
  *    over the rendered number, so it looks like the number itself is being
  *    edited: the caret blinks in place and the rendered digits update live.
+ *    Like the icon bar, the caret follows the backdrop theme so it stays
+ *    readable on light and dark canvases alike.
  *
  * Keyboard shortcuts are scoped: with several players on one page only the
  * host whose canvas was last pressed reacts to right/left/up/space, so two
@@ -172,6 +174,7 @@ function ensureStyles(container: ParentNode): void {
   line-height: 1;
   transform: translateX(-50%);
 }
+.wanim-inline-marker.wanim-theme-light { color: #3a3f45; }
 `;
   container.appendChild(style);
 }
@@ -215,6 +218,8 @@ export class DomInteractiveHost implements InteractiveHost {
   private editorOptions: TextEditOptions | null = null;
   private closing = false;
   private buttonsEnabled = true;
+  /** Whether the canvas backdrop is dark; the inline caret follows it too. */
+  private controlDark = true;
   private resizeObserver: ResizeObserver | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
@@ -482,9 +487,11 @@ export class DomInteractiveHost implements InteractiveHost {
     if (visible) this.positionControls();
   }
 
-  /** Switch the icon colour for light/dark canvas backdrops. */
+  /** Switch the icon and caret colour for light/dark canvas backdrops. */
   setControlTheme(dark: boolean): void {
+    this.controlDark = dark;
     this.controls.classList.toggle("wanim-theme-light", !dark);
+    this.marker?.classList.toggle("wanim-theme-light", !dark);
   }
 
   setButtonsEnabled(enabled: boolean): void {
@@ -553,6 +560,8 @@ export class DomInteractiveHost implements InteractiveHost {
 
     const marker = document.createElement("div");
     marker.className = "wanim-inline-marker";
+    // The white caret vanishes on a white canvas; use dark grey there.
+    marker.classList.toggle("wanim-theme-light", !this.controlDark);
     marker.textContent = "^";
     marker.style.position = "fixed";
     document.body.appendChild(marker);
