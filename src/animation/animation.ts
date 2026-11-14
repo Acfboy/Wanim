@@ -186,13 +186,17 @@ export class Animation {
 
   begin(): void {
     this.starting_mobject = this.create_starting_mobject();
-    if (this.suspend_mobject_updating) this.mobject.suspend_updating();
+    if (this.suspend_mobject_updating && this.mobject._should_suspend_updating_in_animation()) {
+      this.mobject.suspend_updating();
+    }
     this.interpolate(0);
   }
 
   finish(): void {
     this.interpolate(1);
-    if (this.suspend_mobject_updating) this.mobject.resume_updating();
+    if (this.suspend_mobject_updating && this.mobject._should_suspend_updating_in_animation()) {
+      this.mobject.resume_updating();
+    }
   }
 
   interpolate(alpha: number): void {

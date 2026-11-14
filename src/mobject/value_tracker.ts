@@ -29,6 +29,30 @@ export class ValueTracker extends Mobject {
     this.set_value(value);
   }
 
+  /**
+   * A tracker animation (`tracker.animate.set_value(...)`) changes the value
+   * itself, so the tracker's own updaters must keep running to observe the
+   * interpolated frames.  Suspending them would leave dependent mobjects on
+   * whatever the animation's endpoint copies applied.
+   */
+  override _should_suspend_updating_in_animation(): boolean {
+    return false;
+  }
+
+  /**
+   * Trackers are animated through point interpolation, so the animation's
+   * internal copies (starting mobject, target and its aligned copy) already
+   * carry the interpolated value.  Inheriting the live updaters would replay
+   * them with those endpoint values and overwrite the dependent mobjects, so
+   * copies deliberately start without them.  `set_value()` on the original
+   * tracker is unaffected.
+   */
+  override copy(): this {
+    const clone = super.copy();
+    clone.clear_updaters();
+    return clone;
+  }
+
   get_value(): number {
     return Number(this.points.get([0, 0]));
   }
