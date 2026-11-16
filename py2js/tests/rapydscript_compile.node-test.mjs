@@ -814,4 +814,50 @@ await check("direction-vector arithmetic lowers to ρσ_op_* helpers", async () 
   assert.match(js, /ρσ_op_mul\(UP, 3\)/);
 });
 
+await check("item stores dispatch through __setitem__ (direct, augmented, tuple)", async () => {
+  // `obj[key] = value` is `__setitem__` in Python.  It used to compile to a
+  // raw JavaScript property write, so a VGroup tuple swap (`bars[j], bars[k]
+  // = bars[k], bars[j]`) never reordered `submobjects` and later comparisons
+  // highlighted non-adjacent bars.
+  const lines = await runPython(
+    [
+      "class Box:",
+      "    def __init__(self):",
+      "        self.items = [10, 20, 30]",
+      "        self.calls = []",
+      "    def __setitem__(self, key, value):",
+      "        self.calls.append((key, value))",
+      "        self.items[key] = value",
+      "    def __getitem__(self, key):",
+      "        return self.items[key]",
+      "",
+      "box = Box()",
+      "box[1] = 99",
+      "box[2] += 5",
+      "box[0], box[2] = box[2], box[0]",
+      "print(box.items)",
+      "print(len(box.calls))",
+      "",
+    ].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.deepEqual(lines, ["[35, 99, 10]", "4"]);
+});
+
+await check("item stores without __setitem__ keep plain array behavior", async () => {
+  const lines = await runPython(
+    [
+      "items = [10, 20, 30]",
+      "j = 0",
+      "items[j] = 1",
+      "items[j] += 4",
+      "items[j], items[2] = items[2], items[j]",
+      "print(items)",
+      "",
+    ].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.deepEqual(lines, ["[30, 20, 5]"]);
+});
+
 console.log(`\n${passed} passed`);

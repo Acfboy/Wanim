@@ -234,9 +234,8 @@ index fc6322b..40f3554 100644
      if not Array.isArray(args):
          args = list(args)
      if args.length:
-
 diff --git a/src/baselib-internal.pyj b/src/baselib-internal.pyj
-index e0ec495..ed23bcf 100644
+index e0ec495..e8f4ad8 100644
 --- a/src/baselib-internal.pyj
 +++ b/src/baselib-internal.pyj
 @@ -10,6 +10,19 @@ def ρσ_eslice(arr, step, start, end):
@@ -302,7 +301,7 @@ index e0ec495..ed23bcf 100644
  ρσ_desugar_kwargs = (def ():
      if jstype(Object.assign) is 'function':
          return def ():
-@@ -177,13 +226,58 @@ def ρσ_interpolate_kwargs_constructor(apply, f, supplied_args):
+@@ -177,16 +226,69 @@ def ρσ_interpolate_kwargs_constructor(apply, f, supplied_args):
  
  
  def ρσ_getitem(obj, key):
@@ -361,8 +360,21 @@ index e0ec495..ed23bcf 100644
 +
 +
  def ρσ_setitem(obj, key, val):
-     if obj.__setitem__:
-         obj.__setitem__(key, val)
+-    if obj.__setitem__:
+-        obj.__setitem__(key, val)
++    # Python `obj[key] = val` dispatches through `__setitem__`; plain arrays
++    # and dict-like objects fall back to a JavaScript property write.  Probe
++    # defensively: wanim Mobjects may raise AttributeError on unknown
++    # property reads (Proxy get trap).
++    try:
++        s = obj.__setitem__
++    except:
++        s = undefined
++    if s:
++        s.call(obj, key, val)
+     else:
+         if jstype(key) is 'number' and key < 0:
+             key += obj.length
 diff --git a/src/baselib-itertools.pyj b/src/baselib-itertools.pyj
 index 3ff31e9..f00c672 100644
 --- a/src/baselib-itertools.pyj
@@ -477,16 +489,16 @@ index 341df63..a0e9032 100644
              else:
                  output.print('[')
 diff --git a/src/output/loops.pyj b/src/output/loops.pyj
-index b38e56f..ba5adff 100644
+index b38e56f..505095a 100644
 --- a/src/output/loops.pyj
 +++ b/src/output/loops.pyj
-@@ -4,10 +4,30 @@ from __python__ import hash_literals
+@@ -4,23 +4,127 @@ from __python__ import hash_literals
  
  from ast import (
      AST_BaseCall, AST_SymbolRef, AST_Array, AST_Unary, AST_Number,
 -    has_calls, AST_Seq, AST_ListComprehension, is_node_type
 +    has_calls, AST_Seq, AST_ListComprehension, AST_Await, TreeWalker,
-+    Found, is_node_type
++    Found, AST_Sub, AST_ItemAccess, is_node_type
  )
  
  
@@ -509,10 +521,47 @@ index b38e56f..ba5adff 100644
 +    return False
 +
 +
++def is_item_target(node):
++    return is_node_type(node, AST_Sub) or is_node_type(node, AST_ItemAccess)
++
++
++def print_item_store(target, print_value, output):
++    # Python `a[key] = value` calls `__setitem__`; a raw JavaScript index
++    # write only creates an own property, so container classes that override
++    # `__setitem__` (VGroup swaps its submobjects, VDict, ...) silently stayed
++    # unchanged.  Used by tuple/loop unpacking and by assignment printing.
++    output.print('ρσ_setitem(')
++    target.expression.print(output)
++    output.comma()
++    target.property.print(output)
++    output.comma()
++    print_value()
++    output.print(')')
++
++
  def unpack_tuple(elems, output, in_statement):
      for i, elem in enumerate(elems):
          output.indent()
-@@ -21,6 +41,59 @@ def unpack_tuple(elems, output, in_statement):
+-        output.assign(elem)
+-        output.print('ρσ_unpack')
+-        output.with_square(def ():
+-            output.print(i)
+-        )
++        if output.options.operator_overloading and is_item_target(elem):
++            def print_value():
++                output.print('ρσ_unpack')
++                output.with_square(def ():
++                    output.print(i)
++                )
++            print_item_store(elem, print_value, output)
++        else:
++            output.assign(elem)
++            output.print('ρσ_unpack')
++            output.with_square(def ():
++                output.print(i)
++            )
+         if not in_statement or i < elems.length - 1:
+             output.semicolon()
              output.newline()
  
  
@@ -555,8 +604,13 @@ index b38e56f..ba5adff 100644
 +            unpack_nested_target(sub, base + '[' + k + ']', output)
 +    else:
 +        output.indent()
-+        output.assign(target)
-+        output.print(base)
++        if output.options.operator_overloading and is_item_target(target):
++            def print_value():
++                output.print(base)
++            print_item_store(target, print_value, output)
++        else:
++            output.assign(target)
++            output.print(base)
 +        output.end_statement()
 +
 +
@@ -572,7 +626,7 @@ index b38e56f..ba5adff 100644
  def print_do_loop(self, output):
      output.print('do')
      output.space()
-@@ -28,14 +101,14 @@ def print_do_loop(self, output):
+@@ -28,14 +132,14 @@ def print_do_loop(self, output):
      output.space()
      output.print('while')
      output.space()
@@ -589,7 +643,7 @@ index b38e56f..ba5adff 100644
      output.space()
      self._do_print_body(output)
  
-@@ -78,14 +151,14 @@ def print_for_loop_body(output):
+@@ -78,17 +182,22 @@ def print_for_loop_body(output):
              output.indent()
              itervar = 'ρσ_Index' + output.index_counter
              if is_node_type(self.init, AST_Array):
@@ -608,9 +662,19 @@ index b38e56f..ba5adff 100644
 +                    output.end_statement()
 +                    unpack_tuple(flat, output)
              else:
-                 output.assign(self.init)
-                 output.print(itervar)
-@@ -279,7 +352,14 @@ def print_list_comprehension(self, output):
+-                output.assign(self.init)
+-                output.print(itervar)
++                if output.options.operator_overloading and is_item_target(self.init):
++                    def print_value():
++                        output.print(itervar)
++                    print_item_store(self.init, print_value, output)
++                else:
++                    output.assign(self.init)
++                    output.print(itervar)
+                 output.end_statement()
+             output.index_counter += 1
+         if self.simple_for_index:
+@@ -279,7 +388,14 @@ def print_list_comprehension(self, output):
              )
              output.end_statement()
  
@@ -625,7 +689,7 @@ index b38e56f..ba5adff 100644
          output.print('function')
          output.print('()')
          output.space()
-@@ -287,7 +367,10 @@ def print_list_comprehension(self, output):
+@@ -287,7 +403,10 @@ def print_list_comprehension(self, output):
              body_out = output
              if is_generator:
                  body_out.indent()
@@ -637,7 +701,7 @@ index b38e56f..ba5adff 100644
                  body_out.space()
                  body_out.print('{')
                  body_out.newline()
-@@ -295,16 +378,27 @@ def print_list_comprehension(self, output):
+@@ -295,16 +414,27 @@ def print_list_comprehension(self, output):
                  output.set_indentation(output.next_indent())
              body_out.indent()
              body_out.assign('var ρσ_Iter')
@@ -667,7 +731,7 @@ index b38e56f..ba5adff 100644
                      body_out.comma()
                      i.print(body_out)
              else:
-@@ -323,14 +417,14 @@ def print_list_comprehension(self, output):
+@@ -323,14 +453,14 @@ def print_list_comprehension(self, output):
                  body_out.indent()
                  itervar = 'ρσ_Index'
                  if is_node_type(self.init, AST_Array):
@@ -688,7 +752,7 @@ index b38e56f..ba5adff 100644
                  else:
                      body_out.assign(self.init)
                      body_out.print(itervar)
-@@ -339,9 +433,7 @@ def print_list_comprehension(self, output):
+@@ -339,9 +469,7 @@ def print_list_comprehension(self, output):
                      body_out.indent()
                      body_out.print('if')
                      body_out.space()
@@ -712,10 +776,15 @@ index a3dfc5d..a3ec4e7 100644
          'ρσ_last_exception'
      ), output.end_statement()
 diff --git a/src/output/operators.pyj b/src/output/operators.pyj
-index a16673a..74c95eb 100644
+index a16673a..fe99509 100644
 --- a/src/output/operators.pyj
 +++ b/src/output/operators.pyj
-@@ -12,8 +12,33 @@ from output.loops import unpack_tuple
+@@ -8,12 +8,37 @@ from ast import (
+     AST_SimpleStatement, AST_Statement, AST_String, AST_Sub, AST_Symbol,
+     AST_SymbolRef, AST_Unary, is_node_type
+ )
+-from output.loops import unpack_tuple
++from output.loops import unpack_tuple, is_item_target, print_item_store
  
  
  def print_getattr(self, output, skip_expression):  # AST_Dot
@@ -977,10 +1046,53 @@ index a16673a..74c95eb 100644
          output.print(function_ops[self.operator])
          output.with_parens(def ():
              self.left.print(output)
-@@ -363,6 +573,20 @@ def print_existential(self, output):
+@@ -362,7 +572,63 @@ def print_existential(self, output):
+     output.print(')')
  
  
++def print_item_value(left, operator, right, output):
++    # Print the value part of a Python item store.  For augmented assignment
++    # this is `left op right` with `left` read through `ρσ_getitem`, so
++    # `__getitem__`-aware containers behave like Python rather than reading a
++    # raw JavaScript property.
++    if operator is '=':
++        right.print(output)
++        return
++
++    def print_read():
++        output.print('ρσ_getitem(')
++        left.expression.print(output)
++        output.comma()
++        left.property.print(output)
++        output.print(')')
++
++    if output.options.operator_overloading and compound_op_overload_map[operator]:
++        output.print(compound_op_overload_map[operator])
++        output.with_parens(def ():
++            print_read()
++            output.comma()
++            right.print(output)
++        )
++    else:
++        print_read()
++        output.space()
++        output.print(operator.slice(0, -1))
++        output.space()
++        right.print(output)
++
++
  def print_assignment(self, output):
++    if output.options.operator_overloading and is_item_target(self.left):
++        # `a[key] = value` -> `ρσ_setitem(a, key, value)`: JavaScript property
++        # assignment would bypass a Python `__setitem__` override (VGroup
++        # reorders its submobjects; tuple swaps in translated scenes broke).
++        left = self.left
++
++        def print_value():
++            print_item_value(left, self.operator, self.right, output)
++
++        print_item_store(left, print_value, output)
++        return
 +    if (output.options.operator_overloading
 +            and compound_op_overload_map[self.operator]
 +            and (is_node_type(self.left, AST_SymbolRef)
@@ -998,7 +1110,7 @@ index a16673a..74c95eb 100644
      flattened = False
      left = self.left
      if is_node_type(left, AST_Seq):
-@@ -372,7 +596,13 @@ def print_assignment(self, output):
+@@ -372,7 +638,13 @@ def print_assignment(self, output):
          flattened = flat.length > left.elements.length
          output.print('ρσ_unpack')
      else:
@@ -1012,14 +1124,38 @@ index a16673a..74c95eb 100644
      output.space()
      output.print(self.operator)
      output.space()
-@@ -395,6 +625,18 @@ def print_assignment(self, output):
+@@ -394,8 +666,62 @@ def print_assignment(self, output):
+         unpack_tuple(flat, output, True)
  
  
++def print_augmented_item_value(left, helper, right, output):
++    output.print(helper)
++    output.with_parens(def ():
++        output.print('ρσ_getitem(')
++        left.expression.print(output)
++        output.comma()
++        left.property.print(output)
++        output.print(')')
++        output.comma()
++        right.print(output)
++    )
++
++
  def print_assign(self, output):
 +    if self.operator is '@=':
 +        # NOTE (wanim): `a @= b` -> `a = __wan_matmul(a, b)` (PEP 465).
 +        # Like `//=` below this re-evaluates the target; acceptable for the
 +        # plain name/attribute/subscript targets Python allows here.
++        if output.options.operator_overloading and is_item_target(self.left):
++            left = self.left
++
++            def print_value():
++                print_augmented_item_value(
++                    left, '__wan_matmul', self.right, output
++                )
++
++            print_item_store(left, print_value, output)
++            return
 +        output.assign(self.left)
 +        output.print('__wan_matmul')
 +        output.with_parens(def ():
@@ -1029,9 +1165,38 @@ index a16673a..74c95eb 100644
 +        )
 +        return
      if self.operator is '//=':
++        if output.options.operator_overloading and is_item_target(self.left):
++            left = self.left
++
++            def print_value():
++                output.print('Math.floor')
++                output.with_parens(def ():
++                    output.print('ρσ_getitem(')
++                    left.expression.print(output)
++                    output.comma()
++                    left.property.print(output)
++                    output.print(')')
++                    output.space()
++                    output.print('/')
++                    output.space()
++                    self.right.print(output)
++                )
++
++            print_item_store(left, print_value, output)
++            return
          output.assign(self.left)
          output.print('Math.floor')
-@@ -447,7 +689,7 @@ def print_conditional(self, output, condition, consequent, alternative):
+         output.with_parens(def ():
+@@ -413,7 +739,7 @@ def print_assign(self, output):
+             if (
+                 is_node_type(lhs, AST_Seq)
+                 or is_node_type(lhs, AST_Array)
+-                or is_node_type(lhs, AST_ItemAccess)
++                or (output.options.operator_overloading and is_item_target(lhs))
+             ):
+                 is_compound_assign = True
+                 break
+@@ -447,7 +773,7 @@ def print_conditional(self, output, condition, consequent, alternative):
      condition = self.condition
      consequent = self.consequent
      alternative = self.alternative
@@ -1040,7 +1205,7 @@ index a16673a..74c95eb 100644
      output.space()
      output.print('?')
      output.space()
-@@ -460,20 +702,44 @@ def print_conditional(self, output, condition, consequent, alternative):
+@@ -460,20 +786,44 @@ def print_conditional(self, output, condition, consequent, alternative):
  def print_seq(output):
      self = this
      p = output.parent()
@@ -1181,7 +1346,7 @@ index fe87930..47d28d5 100644
          self.print('=')
          self.space()
 diff --git a/src/parse.pyj b/src/parse.pyj
-index 5533155..0acacfd 100644
+index 5533155..5b1bfff 100644
 --- a/src/parse.pyj
 +++ b/src/parse.pyj
 @@ -5,6 +5,7 @@
@@ -1269,7 +1434,7 @@ index 5533155..0acacfd 100644
      def next():
          S.prev = S.token
          if S.peeked.length:
-@@ -622,6 +649,15 @@ def create_parser_ctx(
+@@ -622,6 +652,15 @@ def create_parser_ctx(
              )
              return await simple_statement()
          elif tmp_ is 'keyword':
@@ -1285,7 +1450,7 @@ index 5533155..0acacfd 100644
              tmp_ = S.token.value
              next()
              if tmp_ is 'break':
-@@ -723,10 +759,14 @@ def create_parser_ctx(
+@@ -723,10 +762,14 @@ def create_parser_ctx(
              elif tmp_ is 'return':
                  if S.in_function is 0:
                      croak("'return' outside of function")
@@ -1304,7 +1469,7 @@ index 5533155..0acacfd 100644
                  ret_val = await return_()
                  return new AST_Return({'value': ret_val})
              elif tmp_ is 'await':
-@@ -814,8 +854,9 @@ def create_parser_ctx(
+@@ -814,8 +857,9 @@ def create_parser_ctx(
              croak("'yield' outside of function")
          if S.functions[-1].is_async:
              croak("'yield' not allowed in an async function")
@@ -1316,7 +1481,7 @@ index 5533155..0acacfd 100644
          S.functions[-1].is_generator = True
          is_yield_from = is_('keyword', 'from')
          if is_yield_from:
-@@ -830,13 +871,16 @@ def create_parser_ctx(
+@@ -830,13 +874,16 @@ def create_parser_ctx(
              init = await expression(True, True)
              # standardize AST_Seq into array now for consistency
              if is_node_type(init, AST_Seq):
@@ -1339,7 +1504,9 @@ index 5533155..0acacfd 100644
                  else:
                      tmp = [init]
                  init = new AST_Array({
-@@ -1389,7 +1436,12 @@ def create_parser_ctx(
+@@ -1387,9 +1434,14 @@ def create_parser_ctx(
+         return definition
+ 
      async def function_(in_class, is_expression, is_async=False):
 +        # NOTE (wanim): `new`/`do`/`typeof`/`void`/`instanceof` tokenize as
 +        # keywords/operators but are valid Python identifiers; under
@@ -1361,7 +1528,7 @@ index 5533155..0acacfd 100644
          docstrings = v'[]'
  
          fn_argnames = await (async def ():
-@@ -1433,15 +1478,21 @@ def create_parser_ctx(
+@@ -1433,15 +1486,21 @@ def create_parser_ctx(
              name_token = None
              async def get_arg():
                  nonlocal current_arg_name, name_token
@@ -1387,7 +1554,7 @@ index 5533155..0acacfd 100644
                  seen_names[current_arg_name] = True
                  # save these in order to move back if we have an annotation
                  name_token = S.token
-@@ -1454,7 +1505,7 @@ def create_parser_ctx(
+@@ -1454,7 +1513,7 @@ def create_parser_ctx(
                      annotation = await maybe_conditional()
                      # and now, do as_symbol without the next() at the end
                      # since we are already at the next comma (or end bracket)
@@ -1396,7 +1563,7 @@ index 5533155..0acacfd 100644
                          # assuming the previous context in case
                          # the annotation was over the line
                          if S.input.context().tokline is not def_line:
-@@ -1463,14 +1514,14 @@ def create_parser_ctx(
+@@ -1463,14 +1522,14 @@ def create_parser_ctx(
                              croak('Name expected')
                          return None
                      sym = new AST_SymbolFunarg({
@@ -1413,7 +1580,7 @@ index 5533155..0acacfd 100644
                          # there is no name, which is an error we should
                          # report on the same line as the definition, so
                          # move to that is we're not already there.
-@@ -1480,7 +1531,7 @@ def create_parser_ctx(
+@@ -1480,7 +1539,7 @@ def create_parser_ctx(
                              croak('Name expected')
                          return None
                      sym = new AST_SymbolFunarg({
@@ -1422,7 +1589,7 @@ index 5533155..0acacfd 100644
                          'start': S.token,
                          'end': S.token,
                          'annotation': None
-@@ -1584,7 +1635,11 @@ def create_parser_ctx(
+@@ -1584,7 +1643,11 @@ def create_parser_ctx(
              a = await block_(docstrings)
              S.in_function -= 1
              S.scoped_flags.pop()
@@ -1435,7 +1602,7 @@ index 5533155..0acacfd 100644
              S.classes.pop()
              S.in_class.pop()
              S.in_loop = loop
-@@ -1604,7 +1659,7 @@ def create_parser_ctx(
+@@ -1604,7 +1667,7 @@ def create_parser_ctx(
          })
          definition.return_annotation = return_annotation
          definition.is_generator = is_generator[0]
@@ -1444,7 +1611,7 @@ index 5533155..0acacfd 100644
          if is_node_type(definition, AST_Method):
              definition.static = staticmethod
              definition.is_getter = property_getter
-@@ -1652,6 +1707,103 @@ def create_parser_ctx(
+@@ -1652,6 +1715,103 @@ def create_parser_ctx(
          )
          return definition
  
@@ -1548,7 +1715,7 @@ index 5533155..0acacfd 100644
      async def if_():
          cond = await expression(True)
          body = await statement()
-@@ -1742,10 +1894,25 @@ def create_parser_ctx(
+@@ -1742,10 +1902,25 @@ def create_parser_ctx(
              next()
              exceptions = []
              if not is_('punc', ':') and not is_('keyword', 'as'):
@@ -1578,7 +1745,7 @@ index 5533155..0acacfd 100644
  
              name = None
              if is_('keyword', 'as'):
-@@ -1829,6 +1996,25 @@ def create_parser_ctx(
+@@ -1829,6 +2004,25 @@ def create_parser_ctx(
      async def new_():
          start = S.token
          expect_token('operator', 'new')
@@ -1604,7 +1771,7 @@ index 5533155..0acacfd 100644
          newexp = await expr_atom(False)
  
          if is_('punc', '('):
-@@ -1870,6 +2056,30 @@ def create_parser_ctx(
+@@ -1870,6 +2064,30 @@ def create_parser_ctx(
                  'end': tok,
                  'value': tok.value
              })
@@ -1635,7 +1802,7 @@ index 5533155..0acacfd 100644
          elif tmp_ is 'string':
              return string_()
          elif tmp_ is 'regexp':
-@@ -1911,7 +2121,87 @@ def create_parser_ctx(
+@@ -1911,7 +2129,87 @@ def create_parser_ctx(
          next()
          return ret
  
@@ -1723,7 +1890,7 @@ index 5533155..0acacfd 100644
          if is_('operator', 'new'):
              return await new_()
  
-@@ -1920,20 +2210,34 @@ def create_parser_ctx(
+@@ -1920,20 +2218,34 @@ def create_parser_ctx(
              tmp_ = start.value
              if tmp_ is '(':
                  prev_parens = S.in_parenthesized_expr
@@ -1758,7 +1925,7 @@ index 5533155..0acacfd 100644
                  ex.start = start
                  ex.end = S.token
                  if is_node_type(ex, AST_SymbolRef):
-@@ -1943,11 +2247,19 @@ def create_parser_ctx(
+@@ -1943,11 +2255,19 @@ def create_parser_ctx(
                  if is_node_type(ex, AST_UnaryPrefix):
                      ex.parenthesized = True
                  S.in_parenthesized_expr = prev_parens
@@ -1779,7 +1946,7 @@ index 5533155..0acacfd 100644
  
              unexpected()
  
-@@ -1975,6 +2287,57 @@ def create_parser_ctx(
+@@ -1975,6 +2295,57 @@ def create_parser_ctx(
              func.end = prev()
              return await subscripts(func, allow_calls)
  
@@ -1837,7 +2004,7 @@ index 5533155..0acacfd 100644
          if is_('keyword', 'await'):
              next()
              if S.in_function is 0 or not S.functions[-1].is_async:
-@@ -2047,6 +2410,7 @@ def create_parser_ctx(
+@@ -2047,6 +2418,7 @@ def create_parser_ctx(
                  'args': a, 'kwargs': kwargs,
                  'kwarg_items': kwarg_items, 'starargs': starargs
              })
@@ -1845,7 +2012,7 @@ index 5533155..0acacfd 100644
          single_comprehension = False
          while not is_('punc', ')') and not is_('eof'):
              if not first:
-@@ -2087,6 +2451,18 @@ def create_parser_ctx(
+@@ -2087,6 +2459,18 @@ def create_parser_ctx(
                          break
                      a.push(new AST_CallArg({'value': arg, 'is_array': False}))
              first = False
@@ -1864,7 +2031,7 @@ index 5533155..0acacfd 100644
          if not single_comprehension:
              next()
          return new AST_CallArgs({
-@@ -2096,12 +2472,22 @@ def create_parser_ctx(
+@@ -2096,12 +2480,22 @@ def create_parser_ctx(
  
      @embed_tokens
      async def array_():
@@ -1887,7 +2054,7 @@ index 5533155..0acacfd 100644
                  return await read_comprehension(
                      new AST_ListComprehension({'statement': expr[0]}),
                      ']'
-@@ -2111,8 +2497,12 @@ def create_parser_ctx(
+@@ -2111,8 +2505,12 @@ def create_parser_ctx(
                  expect(',')
  
          arr_rest = await expr_list(']', True, True)
@@ -1901,7 +2068,7 @@ index 5533155..0acacfd 100644
          })
  
      @embed_tokens
-@@ -2152,6 +2542,17 @@ def create_parser_ctx(
+@@ -2152,6 +2550,17 @@ def create_parser_ctx(
                  has_non_const_keys = True
              expect(':')
              obj_val = await expression(False)
@@ -1919,7 +2086,7 @@ index 5533155..0acacfd 100644
              a.push(new AST_ObjectKeyVal({
                  'start': start,
                  'key': left,
-@@ -2182,25 +2583,137 @@ def create_parser_ctx(
+@@ -2182,25 +2591,137 @@ def create_parser_ctx(
          next()
          return new AST_Set({'items': a, 'start': ostart, 'end': prev()})
  
@@ -2069,7 +2236,7 @@ index 5533155..0acacfd 100644
  
      async def dict_comprehension(a, is_pydict, is_jshash):
          if a.length:
-@@ -2232,18 +2745,57 @@ def create_parser_ctx(
+@@ -2232,18 +2753,57 @@ def create_parser_ctx(
          else:
              unexpected()
  
@@ -2130,7 +2297,7 @@ index 5533155..0acacfd 100644
              if not noerror:
                  croak('Name expected')
              return None
-@@ -2270,38 +2822,179 @@ def create_parser_ctx(
+@@ -2270,38 +2830,179 @@ def create_parser_ctx(
          else:
              return False
  
@@ -2332,7 +2499,7 @@ index 5533155..0acacfd 100644
              if is_('operator', '='):
                  # splice-assignment (arr[start:end] = ...)
                  next()  # swallow the assignment
-@@ -2381,6 +3074,18 @@ def create_parser_ctx(
+@@ -2381,6 +3082,18 @@ def create_parser_ctx(
                      )
  
                  _ca3 = v'[]'
@@ -2351,7 +2518,7 @@ index 5533155..0acacfd 100644
                  for _sb in slice_bounds:
                      _ca3.push(new AST_CallArg({
                          'value': _sb, 'is_array': False
-@@ -2388,12 +3093,7 @@ def create_parser_ctx(
+@@ -2388,12 +3101,7 @@ def create_parser_ctx(
                  return await subscripts(
                      new AST_Call({
                          'start': start,
@@ -2365,7 +2532,7 @@ index 5533155..0acacfd 100644
                          'args': new AST_CallArgs({
                              'args': _ca3, 'kwargs': v'[]',
                              'kwarg_items': v'[]', 'starargs': False
-@@ -2439,14 +3139,16 @@ def create_parser_ctx(
+@@ -2439,14 +3147,16 @@ def create_parser_ctx(
          if not expr.parens and get_class_in_scope(expr):
              # this is an object being created using a class
              call_args = await func_call_list()
@@ -2385,7 +2552,7 @@ index 5533155..0acacfd 100644
          else:
              if is_node_type(expr, AST_Dot):
                  c = get_class_in_scope(expr.expression)
-@@ -2456,7 +3158,9 @@ def create_parser_ctx(
+@@ -2456,7 +3166,9 @@ def create_parser_ctx(
                  funcname = expr
  
                  classcall_args = await func_call_list()
@@ -2396,7 +2563,7 @@ index 5533155..0acacfd 100644
                      'start': start,
                      'class': expr.expression,
                      'method': funcname.property,
-@@ -2464,8 +3168,6 @@ def create_parser_ctx(
+@@ -2464,8 +3176,6 @@ def create_parser_ctx(
                      'args': classcall_args,
                      'end': prev()
                  }), True)
@@ -2405,7 +2572,7 @@ index 5533155..0acacfd 100644
              elif is_node_type(expr, AST_SymbolRef):
                  tmp_ = expr.name
                  if tmp_ is 'jstype':
-@@ -2497,14 +3199,30 @@ def create_parser_ctx(
+@@ -2497,18 +3207,41 @@ def create_parser_ctx(
  
              # fall-through to basic function call
              basic_args = await func_call_list()
@@ -2439,7 +2606,6 @@ index 5533155..0acacfd 100644
  
      async def get_attr(expr, allow_calls):
          next()
-@@ -2511,6 +3237,13 @@ def create_parser_ctx(
          prop = as_name()
 +        # NOTE (wanim): attribute names live in the same namespace as the
 +        # symbols above: a method/class variable declared under a JavaScript
@@ -2451,9 +2617,7 @@ index 5533155..0acacfd 100644
          c = get_class_in_scope(expr)
          if c:
              classvars = c.provisional_classvars if c.processing else c.classvars
-             if classvars and v'classvars[prop]':
-                 prop = 'prototype.' + prop
-@@ -2568,6 +3292,19 @@ def create_parser_ctx(
+@@ -2568,6 +3301,19 @@ def create_parser_ctx(
  
      async def maybe_unary(allow_calls):
          start = S.token
@@ -2473,7 +2637,7 @@ index 5533155..0acacfd 100644
          if is_('operator', '@'):
              if S.parsing_decorator:
                  croak('Nested decorators are not allowed')
-@@ -2579,6 +3316,17 @@ def create_parser_ctx(
+@@ -2579,6 +3325,17 @@ def create_parser_ctx(
              return new AST_EmptyStatement({
                  'stype': '@', 'start': prev(), 'end': prev()
              })
@@ -2491,7 +2655,7 @@ index 5533155..0acacfd 100644
          if is_('operator') and UNARY_PREFIX[start.value]:
              next()
              is_parenthesized = is_('punc', '(')
-@@ -2614,6 +3362,12 @@ def create_parser_ctx(
+@@ -2614,6 +3371,12 @@ def create_parser_ctx(
          if no_in and (op is 'in' or op is 'nin'):
              op = None
  
@@ -2504,7 +2668,7 @@ index 5533155..0acacfd 100644
          prec = PRECEDENCE[op] if op is not None else None
          if prec is not None and prec > min_prec:
              next()
-@@ -2684,7 +3438,8 @@ def create_parser_ctx(
+@@ -2684,7 +3447,8 @@ def create_parser_ctx(
          start = S.token
          left = await maybe_conditional(no_in)
          val = S.token.value
@@ -2514,7 +2678,7 @@ index 5533155..0acacfd 100644
              if only_plain_assignment and val is not '=':
                  croak(
                      'Invalid assignment operator for chained assignment: '
-@@ -2711,22 +3466,53 @@ def create_parser_ctx(
+@@ -2711,22 +3475,53 @@ def create_parser_ctx(
              if a.length is 1:
                  return a[0]
  
@@ -2571,7 +2735,7 @@ index 5533155..0acacfd 100644
                  if is_node_type(expr, AST_Assign):
                      left[-1] = left[-1].left
                      seq_cdr = await expression(True, no_in)
-@@ -2759,6 +3545,30 @@ def create_parser_ctx(
+@@ -2759,6 +3554,30 @@ def create_parser_ctx(
                      'end': peek()
                  })
  
@@ -2602,7 +2766,7 @@ index 5533155..0acacfd 100644
              return build_seq(left)
          return expr
  
-@@ -2853,6 +3663,10 @@ def create_parser_ctx(
+@@ -2853,6 +3672,10 @@ def create_parser_ctx(
          toplevel.filename = options.filename
          toplevel.imported_module_ids = imported_module_ids
          toplevel.classes = scan_for_classes(toplevel.body)
@@ -2613,7 +2777,7 @@ index 5533155..0acacfd 100644
          toplevel.import_order = Object.keys(imported_modules).length
          toplevel.module_id = module_id
          imported_modules[module_id] = toplevel
-@@ -2986,6 +3800,319 @@ def create_parser_ctx(
+@@ -2986,6 +3809,319 @@ def create_parser_ctx(
      return run_parser
  
  
@@ -2933,7 +3097,7 @@ index 5533155..0acacfd 100644
  async def parse(text, options):
      options = defaults(options, {
          'filename': None,  # name of the file being parsed
-@@ -2999,6 +4126,31 @@ async def parse(text, options):
+@@ -2999,6 +4135,31 @@ async def parse(text, options):
          'classes': undefined,
          'scoped_flags': {},  # Global scoped flags (used by the REPL)
          'discard_asserts': False,
@@ -2965,7 +3129,7 @@ index 5533155..0acacfd 100644
          'module_cache_dir': '',
          # When True, continue parsing past syntax errors (used by the
          # LSP). See run_parser/block_.
-@@ -3036,6 +4188,13 @@ async def parse(text, options):
+@@ -3036,6 +4197,13 @@ async def parse(text, options):
          'in_comprehension': False,
          'in_parenthesized_expr': False,
          'in_delete': False,
