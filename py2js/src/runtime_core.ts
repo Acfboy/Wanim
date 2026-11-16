@@ -3851,6 +3851,24 @@ export function createRuntimeCore(deps: RuntimeDeps) {
    * The last argument is the assigned value; the preceding arguments are the
    * same specs `wanGetItem` accepts. Returns the value for chained stores.
    */
+  /** Turn a `"start:stop[:step]"` spec into the slice object Python passes to
+   *  a custom `__setitem__` (numpy strings stay strings inside the NDArray /
+   *  array branches above). */
+  function sliceSpecToObject(spec: string): Any {
+    const [startText, stopText, stepText] = parseSliceParts(spec);
+    return {
+      start: parseSliceInt(startText),
+      stop: parseSliceInt(stopText),
+      step: parseSliceInt(stepText),
+    };
+  }
+
+  function normalizeCustomSpec(spec: Any): Any {
+    return typeof spec === "string" && spec.includes(":")
+      ? sliceSpecToObject(spec)
+      : spec;
+  }
+
   function wanSetItem(obj: Any, ...args: Any[]): Any {
     if (args.length < 2) {
       throw new TypeError("__wan_setitem requires at least one index and a value");
@@ -3867,7 +3885,11 @@ export function createRuntimeCore(deps: RuntimeDeps) {
     }
     const setitem = (obj as Any).__setitem__;
     if (typeof setitem === "function") {
-      return setitem.call(obj, specs.length === 1 ? specs[0] : specs, value);
+      return setitem.call(
+        obj,
+        specs.length === 1 ? normalizeCustomSpec(specs[0]) : specs.map(normalizeCustomSpec),
+        value,
+      );
     }
     if (specs.length === 1) {
       (obj as Any)[specs[0] as Any] = value;
@@ -3913,6 +3935,18 @@ export function createRuntimeCore(deps: RuntimeDeps) {
       const spec = `${si}:${ei}`;
       const rest = new Array<string>(shape.length - 1).fill(":");
       wanSetItemNd(arr, [spec, ...rest], val);
+      return;
+    }
+    const setitem = (arr as Any).__setitem__;
+    if (typeof setitem === "function") {
+      // Python objects that override __setitem__ receive a slice object; the
+      // Array.prototype.splice fallback below would write numeric properties
+      // on the object and leave its own storage untouched.
+      setitem.call(
+        arr,
+        { start: start === undefined ? null : start, stop: end === undefined ? null : end },
+        val,
+      );
       return;
     }
     let s: Any = start || 0;

@@ -43,6 +43,31 @@ describe("review fixes", () => {
     expect(() => group.__setitem__(99, new Circle())).toThrowError(/index out of range/);
   });
 
+  it("VGroup.__setitem__ replaces slices and extended slices like Python lists", () => {
+    const a = new Circle();
+    const b = new Square();
+    const c = new Circle();
+    const d = new Square();
+    const x = new Circle();
+    const y = new Square();
+    const z = new Circle();
+    const group = new VGroup(a, b, c, d);
+
+    // Different-length replacement (list slice assignment).
+    group.__setitem__({ start: 1, stop: 3 }, [x, y, z]);
+    expect(group.submobjects).toEqual([a, x, y, z, d]);
+
+    // Extended slice: one-for-one, like CPython.
+    const p = new Circle();
+    const q = new Square();
+    group.__setitem__({ start: 0, stop: 5, step: 2 }, [p, q, a]);
+    expect(group.submobjects).toEqual([p, x, q, z, a]);
+
+    expect(() => group.__setitem__({ start: 0, stop: 5, step: 2 }, [p])).toThrowError(
+      /extended slice/,
+    );
+  });
+
   it("uses __argnames__ rather than arity to decide whether an updater takes dt", () => {
     const mob = new Mobject();
     const withDt: Array<number | undefined> = [];

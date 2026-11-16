@@ -235,7 +235,7 @@ index fc6322b..40f3554 100644
          args = list(args)
      if args.length:
 diff --git a/src/baselib-internal.pyj b/src/baselib-internal.pyj
-index e0ec495..e8f4ad8 100644
+index e0ec495..cea0957 100644
 --- a/src/baselib-internal.pyj
 +++ b/src/baselib-internal.pyj
 @@ -10,6 +10,19 @@ def ρσ_eslice(arr, step, start, end):
@@ -375,6 +375,74 @@ index e0ec495..e8f4ad8 100644
      else:
          if jstype(key) is 'number' and key < 0:
              key += obj.length
+@@ -211,7 +313,67 @@ def ρσ_bound_index(idx, arr):
+     return idx
+ 
+ 
++def ρσ_inplace_op(a, b, method, fallback):
++    # Python augmented assignment prefers `__iadd__`/`__isub__`/... and
++    # falls back to the binary operator only when the method is absent.
++    try:
++        f = a[method]
++    except:
++        f = undefined
++    if f:
++        return f.call(a, b)
++    return fallback(a, b)
++
++
++def ρσ_iadd(a, b):
++    return ρσ_inplace_op(a, b, '__iadd__', ρσ_op_add)
++
++
++def ρσ_isub(a, b):
++    return ρσ_inplace_op(a, b, '__isub__', ρσ_op_sub)
++
++
++def ρσ_imul(a, b):
++    return ρσ_inplace_op(a, b, '__imul__', ρσ_op_mul)
++
++
++def ρσ_itruediv(a, b):
++    return ρσ_inplace_op(a, b, '__itruediv__', ρσ_op_div)
++
++
++def ρσ_ifloordiv(a, b):
++    return ρσ_inplace_op(a, b, '__ifloordiv__', ρσ_op_floordiv)
++
++
++def ρσ_imod(a, b):
++    return ρσ_inplace_op(a, b, '__imod__', ρσ_op_mod)
++
++
++def ρσ_ipow(a, b):
++    return ρσ_inplace_op(a, b, '__ipow__', ρσ_op_pow)
++
++
++def ρσ_iand(a, b):
++    return ρσ_inplace_op(a, b, '__iand__', ρσ_op_bitand)
++
++
++def ρσ_ior(a, b):
++    return ρσ_inplace_op(a, b, '__ior__', ρσ_op_bitor)
++
++
++def ρσ_ixor(a, b):
++    return ρσ_inplace_op(a, b, '__ixor__', ρσ_op_bitxor)
++
++
+ def ρσ_splice(arr, val, start, end):
++    # Python objects with __setitem__ receive a slice object; the
++    # Array.prototype.splice fallback would only add numeric properties.
++    try:
++        s = arr.__setitem__
++    except:
++        s = undefined
++    if s:
++        return s.call(arr, v'{start: start, stop: end}', val)
+     start = start or 0
+     if start < 0:
+         start += arr.length
 diff --git a/src/baselib-itertools.pyj b/src/baselib-itertools.pyj
 index 3ff31e9..f00c672 100644
 --- a/src/baselib-itertools.pyj
@@ -776,12 +844,19 @@ index a3dfc5d..a3ec4e7 100644
          'ρσ_last_exception'
      ), output.end_statement()
 diff --git a/src/output/operators.pyj b/src/output/operators.pyj
-index a16673a..fe99509 100644
+index a16673a..ee774be 100644
 --- a/src/output/operators.pyj
 +++ b/src/output/operators.pyj
-@@ -8,12 +8,37 @@ from ast import (
-     AST_SimpleStatement, AST_Statement, AST_String, AST_Sub, AST_Symbol,
-     AST_SymbolRef, AST_Unary, is_node_type
+@@ -4,16 +4,41 @@ from __python__ import hash_literals
+ 
+ from ast import (
+     AST_Array, AST_Assign, AST_BaseCall, AST_Binary, AST_Conditional,
+-    AST_ItemAccess, AST_Number, AST_Object, AST_Return, AST_Seq, AST_Set,
+-    AST_SimpleStatement, AST_Statement, AST_String, AST_Sub, AST_Symbol,
+-    AST_SymbolRef, AST_Unary, is_node_type
++    AST_Dot, AST_ItemAccess, AST_Number, AST_Object, AST_Return, AST_Seq,
++    AST_Set, AST_SimpleStatement, AST_Statement, AST_String, AST_Sub,
++    AST_Symbol, AST_SymbolRef, AST_Unary, is_node_type
  )
 -from output.loops import unpack_tuple
 +from output.loops import unpack_tuple, is_item_target, print_item_store
@@ -930,15 +1005,15 @@ index a16673a..fe99509 100644
 +}
 +
 +compound_op_overload_map = {
-+    '+=': 'ρσ_op_add',
-+    '-=': 'ρσ_op_sub',
-+    '*=': 'ρσ_op_mul',
-+    '/=': 'ρσ_op_div',
-+    '%=': 'ρσ_op_mod',
-+    '**=': 'ρσ_op_pow',
-+    '&=': 'ρσ_op_bitand',
-+    '|=': 'ρσ_op_bitor',
-+    '^=': 'ρσ_op_bitxor',
++    '+=': 'ρσ_iadd',
++    '-=': 'ρσ_isub',
++    '*=': 'ρσ_imul',
++    '/=': 'ρσ_itruediv',
++    '%=': 'ρσ_imod',
++    '**=': 'ρσ_ipow',
++    '&=': 'ρσ_iand',
++    '|=': 'ρσ_ior',
++    '^=': 'ρσ_ixor',
 +}
 +
  
@@ -1046,7 +1121,7 @@ index a16673a..fe99509 100644
          output.print(function_ops[self.operator])
          output.with_parens(def ():
              self.left.print(output)
-@@ -362,7 +572,63 @@ def print_existential(self, output):
+@@ -362,7 +572,65 @@ def print_existential(self, output):
      output.print(')')
  
  
@@ -1096,9 +1171,11 @@ index a16673a..fe99509 100644
 +    if (output.options.operator_overloading
 +            and compound_op_overload_map[self.operator]
 +            and (is_node_type(self.left, AST_SymbolRef)
-+                 or is_node_type(self.left, AST_Symbol))):
-+        # `x += y` -> `x = ρσ_op_add(x, y)` so Python `__iadd__`/array
-+        # arithmetic works instead of JavaScript's stringify-then-coerce `+=`.
++                 or is_node_type(self.left, AST_Symbol)
++                 or is_node_type(self.left, AST_Dot))):
++        # `x += y` and `obj.x += y` -> `x = ρσ_op_add(x, y)` so Python
++        # `__iadd__`/array arithmetic works instead of JavaScript's
++        # stringify-then-coerce `+=`.
 +        output.assign(self.left)
 +        output.print(compound_op_overload_map[self.operator])
 +        output.with_parens(def ():
@@ -1110,7 +1187,7 @@ index a16673a..fe99509 100644
      flattened = False
      left = self.left
      if is_node_type(left, AST_Seq):
-@@ -372,7 +638,13 @@ def print_assignment(self, output):
+@@ -372,7 +640,13 @@ def print_assignment(self, output):
          flattened = flat.length > left.elements.length
          output.print('ρσ_unpack')
      else:
@@ -1124,7 +1201,7 @@ index a16673a..fe99509 100644
      output.space()
      output.print(self.operator)
      output.space()
-@@ -394,8 +666,62 @@ def print_assignment(self, output):
+@@ -394,8 +668,62 @@ def print_assignment(self, output):
          unpack_tuple(flat, output, True)
  
  
@@ -1165,29 +1242,29 @@ index a16673a..fe99509 100644
 +        )
 +        return
      if self.operator is '//=':
-+        if output.options.operator_overloading and is_item_target(self.left):
-+            left = self.left
++        if output.options.operator_overloading:
++            if is_item_target(self.left):
++                left = self.left
 +
-+            def print_value():
-+                output.print('Math.floor')
-+                output.with_parens(def ():
-+                    output.print('ρσ_getitem(')
-+                    left.expression.print(output)
-+                    output.comma()
-+                    left.property.print(output)
-+                    output.print(')')
-+                    output.space()
-+                    output.print('/')
-+                    output.space()
-+                    self.right.print(output)
-+                )
++                def print_item_floor():
++                    print_augmented_item_value(
++                        left, 'ρσ_ifloordiv', self.right, output
++                    )
 +
-+            print_item_store(left, print_value, output)
++                print_item_store(left, print_item_floor, output)
++                return
++            output.assign(self.left)
++            output.print('ρσ_ifloordiv')
++            output.with_parens(def ():
++                self.left.print(output)
++                output.comma()
++                self.right.print(output)
++            )
 +            return
          output.assign(self.left)
          output.print('Math.floor')
          output.with_parens(def ():
-@@ -413,7 +739,7 @@ def print_assign(self, output):
+@@ -413,7 +741,7 @@ def print_assign(self, output):
              if (
                  is_node_type(lhs, AST_Seq)
                  or is_node_type(lhs, AST_Array)
@@ -1196,7 +1273,7 @@ index a16673a..fe99509 100644
              ):
                  is_compound_assign = True
                  break
-@@ -447,7 +773,7 @@ def print_conditional(self, output, condition, consequent, alternative):
+@@ -447,7 +775,7 @@ def print_conditional(self, output, condition, consequent, alternative):
      condition = self.condition
      consequent = self.consequent
      alternative = self.alternative
@@ -1205,7 +1282,7 @@ index a16673a..fe99509 100644
      output.space()
      output.print('?')
      output.space()
-@@ -460,20 +786,44 @@ def print_conditional(self, output, condition, consequent, alternative):
+@@ -460,20 +788,44 @@ def print_conditional(self, output, condition, consequent, alternative):
  def print_seq(output):
      self = this
      p = output.parent()

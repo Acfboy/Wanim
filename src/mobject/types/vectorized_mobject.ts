@@ -1,6 +1,6 @@
 import { allclose, array, NDArray } from "numpy-ts";
 import { bump_mobject_geometry_epoch, bump_mobject_structure_epoch } from "../../utils/render_epoch.js";
-import { Mobject, _rawMobject, assertFinitePoints, hasNonFinite, type MobjectOptions, type MobjectSlice, type MobjectUpdater } from "../mobject.js";
+import { Mobject, _rawMobject, assertFinitePoints, hasNonFinite, rangeValues, sliceRange, type MobjectOptions, type MobjectSlice, type MobjectUpdater } from "../mobject.js";
 import { ManimColor, WHITE, BLACK, interpolate_color, type ParsableManimColor } from "../../utils/color/core.js";
 import { pointRows, pointsFrom, pointFrom, pointAt, numeric, addPoints, subtractPoints, scalePoint, norm, toPythonRepr, pythonTypeName, isNDArray, nestedRows, linspace, _cContiguousRows, _readFlatStore, _flatStoreSlots } from "../../utils/arrays.js";
 import { bezier, _bezier_remap_flat, get_smooth_cubic_bezier_handle_points_rows, integer_interpolate, interpolate, _partial_bezier_points_flat, proportions_along_bezier_curve_for_point } from "../../utils/bezier.js";
@@ -3084,13 +3084,45 @@ export class VGroup extends VMobject {
     return this.remove(vmobject);
   }
 
-  __setitem__(key: number, value: VMobject | VMobject[]): void {
+  __setitem__(key: number | MobjectSlice, value: VMobject | VMobject[]): void {
     // Python's `VGroup.__setitem__` delegates to a list assignment, so a
-    // negative key addresses from the end.  The old port wrote the string
-    // property "-1" and left the family caches stale.
-    const replacement = (Array.isArray(value) ? value : [value]) as VMobject[];
+    // negative key addresses from the end and a slice replaces a range.  The
+    // old port wrote the string property "-1" and left the family caches
+    // stale; slice stores were not handled at all.
+    const isSliceKey = typeof key === "object" && key !== null;
+    const iterableValue =
+      value !== null &&
+      value !== undefined &&
+      typeof (value as { [Symbol.iterator]?: unknown })[Symbol.iterator] === "function";
+    const replacement = Array.isArray(value)
+      ? (value as VMobject[])
+      : isSliceKey && iterableValue
+        ? [...(value as Iterable<VMobject>)]
+        : [value as VMobject];
     this._assert_valid_submobjects(replacement);
     const length = this.submobjects.length;
+    if (isSliceKey) {
+      const { start, stop, step } = sliceRange(length, key);
+      const indices = rangeValues(start, stop, step);
+      if (step === 1) {
+        this.submobjects.splice(start, Math.max(0, stop - start), ...replacement);
+      } else {
+        if (replacement.length !== indices.length) {
+          const error = new Error(
+            `attempt to assign sequence of size ${replacement.length} ` +
+              `to extended slice of size ${indices.length}`,
+          );
+          error.name = "ValueError";
+          throw error;
+        }
+        for (let t = 0; t < indices.length; t += 1) {
+          this.submobjects[indices[t] as number] = replacement[t] as VMobject;
+        }
+      }
+      bump_mobject_geometry_epoch();
+      bump_mobject_structure_epoch();
+      return;
+    }
     const index = key < 0 ? key + length : key;
     if (!Number.isInteger(index) || index < 0 || index >= length) {
       const error = new Error("VGroup assignment index out of range");

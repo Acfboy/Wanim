@@ -89,6 +89,15 @@ sandbox.__wan_setitem = (obj, ...args) => {
 // wanim runtime binds prototype methods to their instance); this minimal
 // version is enough for the reserved-word attribute regression test below.
 sandbox.ρσ_op_add = (a, b) => a + b;
+sandbox.ρσ_op_sub = (a, b) => a - b;
+sandbox.ρσ_op_mul = (a, b) => a * b;
+sandbox.ρσ_op_div = (a, b) => a / b;
+sandbox.ρσ_op_floordiv = (a, b) => Math.floor(a / b);
+sandbox.ρσ_op_mod = (a, b) => a % b;
+sandbox.ρσ_op_pow = (a, b) => a ** b;
+sandbox.ρσ_op_bitand = (a, b) => a & b;
+sandbox.ρσ_op_bitor = (a, b) => a | b;
+sandbox.ρσ_op_bitxor = (a, b) => a ^ b;
 sandbox.ρσ_getdot = (obj, name) => {
   const value = obj[name];
   if (
@@ -842,6 +851,79 @@ await check("item stores dispatch through __setitem__ (direct, augmented, tuple)
     { operator_overloading: true },
   );
   assert.deepEqual(lines, ["[35, 99, 10]", "4"]);
+});
+
+await check("attribute augmented assignment uses overloaded operators", async () => {
+  // `obj.x += y` used to fall through to JavaScript's `+=`, which stringifies
+  // arrays (`[0, 0, 0] + [1, 2, 3]`); route it through the same ρσ_op_*
+  // helpers as a bare-name `x += y`.
+  const js = await compilePython(
+    ["c.v += [1, 2, 3]", "c.n += 2", "c.s += 'b'", "c.flag &= 1", ""].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.match(js, /c\.v = ρσ_iadd\(c\.v,/);
+  assert.match(js, /c\.n = ρσ_iadd\(c\.n, 2\)/);
+  assert.match(js, /c\.s = ρσ_iadd\(c\.s, "b"\)/);
+  assert.match(js, /c\.flag = ρσ_iand\(c\.flag, 1\)/);
+  assert.doesNotMatch(js, /c\.v \+=/);
+
+  const lines = await runPython(
+    [
+      "class C:",
+      "    def __init__(self):",
+      "        self.n = 1",
+      "        self.s = 'a'",
+      "c = C()",
+      "c.n += 2",
+      "c.s += 'b'",
+      "print(c.n, c.s)",
+      "",
+    ].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.deepEqual(lines, ["3 ab"]);
+});
+
+await check("augmented assignment prefers __iadd__/__isub__ over __add__", async () => {
+  const lines = await runPython(
+    [
+      "class Acc:",
+      "    def __init__(self):",
+      "        self.v = 0",
+      "    def __iadd__(self, x):",
+      "        self.v += x",
+      "        return self",
+      "    def __isub__(self, x):",
+      "        self.v -= x",
+      "        return self",
+      "a = Acc()",
+      "b = a",
+      "a += 2",
+      "a -= 1",
+      "print(a.v, b.v, a is b)",
+      "",
+    ].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.deepEqual(lines, ["1 1 True"]);
+});
+
+await check("slice stores dispatch through __setitem__ with a slice object", async () => {
+  const lines = await runPython(
+    [
+      "class Sink:",
+      "    def __init__(self):",
+      "        self.got = None",
+      "    def __setitem__(self, key, value):",
+      "        self.got = (key.start, key.stop, value)",
+      "sink = Sink()",
+      "sink[1:3] = [7, 8]",
+      "print(sink.got)",
+      "",
+    ].join("\n"),
+    { operator_overloading: true },
+  );
+  assert.deepEqual(lines, ["[1, 3, [7, 8]]"]);
 });
 
 await check("item stores without __setitem__ keep plain array behavior", async () => {

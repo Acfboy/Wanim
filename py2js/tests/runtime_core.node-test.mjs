@@ -1333,4 +1333,15 @@ check("getDot reproduces Mobject get_/set_/AttributeError fallbacks without a Pr
   assert.equal(core2.getDot(mob, "1"), mob.submobjects[0]);
 });
 
+check("pythonSplice dispatches slice stores through __setitem__", () => {
+  const calls = [];
+  const target = {
+    __setitem__(key, value) {
+      calls.push([key, value]);
+    },
+  };
+  core.pythonSplice(target, [7, 8], 1, 3);
+  assert.deepEqual(calls, [[{ start: 1, stop: 3 }, [7, 8]]]);
+});
+
 console.log(`\n${passed} tests passed`);
