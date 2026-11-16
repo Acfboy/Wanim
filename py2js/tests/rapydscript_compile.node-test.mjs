@@ -108,6 +108,10 @@ sandbox.ρσ_getdot = (obj, name) => {
   }
   return value;
 };
+sandbox.ρσ_call_attr = (value, name) => {
+  if (typeof value === "function") return value;
+  throw new TypeError(`'${typeof value}' object is not callable (attribute '${name}')`);
+};
 
 async function compilePython(source, extraOptions = {}) {
   return sandbox.RapydScript.compile(source, "test.py", {
@@ -423,7 +427,7 @@ await check("reserved-word methods and attributes use the renamed slot", async (
   assert.match(js, /T\.prototype\.case_modified/);
   assert.match(js, /T\.prototype\.default_modified/);
   assert.match(js, /T\.prototype\.new_modified/);
-  assert.match(js, /ρσ_getdot\(self, "switch_modified"\)\(1\)/);
+  assert.match(js, /ρσ_call_attr\(ρσ_getdot\(self, "switch_modified"\), "switch_modified"\)\(1\)/);
   assert.doesNotMatch(js, /ρσ_getdot\(self, "switch"\)/);
   const lines = await runPython(source, { operator_overloading: true });
   assert.deepEqual(lines, ["3 3 6"]);
@@ -755,7 +759,7 @@ await check("attribute callees are routed through getdot without a Mobject Proxy
     ].join("\n"),
     { operator_overloading: true },
   );
-  assert.match(js, /ρσ_getdot\(m, "get_answer"\)\(\)/);
+  assert.match(js, /ρσ_call_attr\(ρσ_getdot\(m, "get_answer"\), "get_answer"\)\(\)/);
   assert.match(js, /ρσ_getdot\(m, "width"\)/);
   // Assignment targets stay lvalues, not helper calls.
   assert.match(js, /m\.width = 3/);

@@ -850,6 +850,94 @@ function isRegExpValue(value: Any): boolean {
 /** An attribute-read helper with the same contract as `ρσ_getdot`. */
 export type DotGetter = (obj: Any, name: string) => Any;
 
+/** Python's type name for an attribute-error message. */
+function pythonAttributeTypeName(value: Any): string {
+  if (value === null || value === undefined) return "NoneType";
+  const kind = typeof value;
+  if (kind === "boolean") return "bool";
+  if (kind === "number") return Number.isInteger(value) ? "int" : "float";
+  if (kind === "bigint") return "int";
+  if (kind === "string") return "str";
+  if (kind === "symbol") return "symbol";
+  if (Array.isArray(value)) return "list";
+  if (value instanceof Set) return "set";
+  if (value instanceof Map) return "dict";
+  // numpy-ts boxes arrays in an NDArray class; names differ across builds.
+  try {
+    if (Array.isArray((value as Any).shape) && typeof (value as Any).dtype === "string") {
+      return "ndarray";
+    }
+  } catch {
+    /* some Proxy objects throw on attribute probes */
+  }
+  if (typeof value === "function") {
+    try {
+      const wrapped = (value as Any).__wrapped_native__;
+      if (typeof wrapped === "function" && typeof wrapped.name === "string" && wrapped.name !== "") {
+        return wrapped.name;
+      }
+      if (typeof (value as Any).name === "string" && (value as Any).name !== "") {
+        return (value as Any).name;
+      }
+    } catch {
+      /* fall through */
+    }
+    return "function";
+  }
+  try {
+    const name = (value as Any).constructor?.name;
+    if (typeof name === "string" && name !== "") return name;
+  } catch {
+    /* fall through */
+  }
+  return "object";
+}
+
+/**
+ * Build Python's `AttributeError` for a missing attribute.
+ *
+ * Rapydscript used to return `undefined` for a missing property, so calling a
+ * misspelled method surfaced as the opaque `TypeError: ρσ_getdot(...) is not a
+ * function`.  The generated `ρσ_getdot` reads and the primitive wrapper now
+ * throw this instead, naming both the receiver type and the attribute.
+ */
+export function pythonAttributeError(value: Any, name: string): Error {
+  let moduleName: unknown;
+  try {
+    moduleName = value === null || value === undefined
+      ? undefined
+      : (value as Any).__wanim_module_name__;
+  } catch {
+    moduleName = undefined;
+  }
+  const error = new Error(
+    typeof moduleName === "string" && moduleName !== ""
+      ? `module '${moduleName}' has no attribute '${name}'`
+      : `'${pythonAttributeTypeName(value)}' object has no attribute '${name}'`,
+  );
+  error.name = "AttributeError";
+  return error;
+}
+
+/**
+ * Python's call check for attribute callees.
+ *
+ * The compiler wraps `obj.method(...)` as `ρσ_call_attr(ρσ_getdot(...), "method")(...)`.
+ * A missing attribute already raises AttributeError in `getDot`; this catches
+ * the other common mistake, calling a property (`mob.radius()`,
+ * `self.camera()`), which used to fail as the opaque
+ * `TypeError: ρσ_getdot(...) is not a function`.
+ */
+export function pythonCallable(value: Any, name?: string): Any {
+  if (typeof value === "function") return value;
+  const suffix = name === undefined || name === "" ? "" : ` (attribute '${name}')`;
+  const error = new TypeError(
+    `'${pythonAttributeTypeName(value)}' object is not callable${suffix}`,
+  );
+  error.name = "TypeError";
+  throw error;
+}
+
 /** The translated-code realm's prototypes for unboxed primitives. */
 export interface PrimitivePrototypes {
   string?: Any;
@@ -900,7 +988,8 @@ export function makePrimitiveAwareGetDot(
     if (proto === undefined || proto === null) return getDot(obj, name);
     // `length` is an own property of the boxed String, not of the prototype
     // (String.prototype.length is 0), so it cannot come from `proto`.
-    const value = kind === "string" && name === "length"
+    const isLength = kind === "string" && name === "length";
+    const value = isLength
       ? (obj as string).length
       // `Reflect.get` with the primitive as receiver: a getter (`.real`,
       // `.imag`) runs with the value as `this`, and a data property returns
@@ -908,6 +997,9 @@ export function makePrimitiveAwareGetDot(
       // authoritative: it carries the Python `replace`/`split`/... shims, so
       // preferring a host-realm function here would lose Python semantics.
       : Reflect.get(proto, name, obj);
+    if (value === undefined && !isLength && !(name in proto)) {
+      throw pythonAttributeError(obj, name);
+    }
     if (typeof value !== "function") return value;
     const bound = function (this: Any, ...args: Any[]): Any {
       return (value as Any).apply(obj, args);
@@ -4137,13 +4229,18 @@ export function createRuntimeCore(deps: RuntimeDeps) {
   ]);
 
   function getDot(obj: Any, name: string): Any {
+    if (obj === null || obj === undefined) {
+      // Python's None has no attributes; report it instead of letting the
+      // engine throw "Cannot read properties of null (reading '...')".
+      throw pythonAttributeError(obj, name);
+    }
     const value = (obj as Any)[name];
     if ((value === undefined || value === null) && (name === "real" || name === "imag")) {
       // Bare `{re, im}` complex values (e.g. a plain object, or a numpy-ts
       // `Complex` from before the prototype patch): alias to `re`/`im` so
       // `z.real`/`z.imag` keep working even without the prototype getters.
       try {
-        if (obj !== null && obj !== undefined && typeof obj === "object") {
+        if (typeof obj === "object" && obj !== null) {
           const alias = name === "real" ? (obj as Any).re : (obj as Any).im;
           if (typeof alias === "number") return alias;
         }
@@ -4153,7 +4250,6 @@ export function createRuntimeCore(deps: RuntimeDeps) {
     }
     if (
       value === undefined &&
-      obj !== null && obj !== undefined &&
       typeof obj === "object" &&
       isMobjectLike(obj) &&
       !(name in (obj as object))
@@ -4175,8 +4271,28 @@ export function createRuntimeCore(deps: RuntimeDeps) {
       const attr = (obj as Any).__getattr__;
       if (typeof attr === "function") return attr.call(obj, name);
     }
+    if (value === undefined) {
+      let exists = true;
+      try {
+        exists = name in Object(obj);
+      } catch {
+        /* hostile Proxy: the successful read above is the best evidence */
+      }
+      if (!exists) {
+        // Python semantics for a missing attribute.  The previous `undefined`
+        // return made a misspelled method call fail later as
+        // `ρσ_getdot(...) is not a function`, without naming the attribute.
+        if (
+          name.startsWith("__") ||
+          name.startsWith("@@") ||
+          mobjectProtocolProps.has(name)
+        ) {
+          return undefined;
+        }
+        throw pythonAttributeError(obj, name);
+      }
+    }
     if (typeof value !== "function") return value;
-    if (obj === null || obj === undefined) return value;
     if (typeof obj !== "object" && typeof obj !== "function") return value;
     let cache = dotCache.get(obj);
     if (cache === undefined) {
@@ -6888,21 +7004,28 @@ export function createRuntimeCore(deps: RuntimeDeps) {
     const wrapped = wrapWanimNamespace(wanim);
     Object.assign(globals, wrapped);
     const numpyFacade = buildNumpy();
+    Object.defineProperty(numpyFacade, "__wanim_module_name__", {value: "numpy", configurable: true});
     globals.np = numpyFacade;
     globals.numpy = numpyFacade;
     // Python's `random` module (see `python_random.ts`): `import random` and
     // `from random import ...` are stripped by `preprocess.ts`, and the
     // module object is provided here as a global instead.
-    globals.random = buildPythonRandom();
+    const randomModule = buildPythonRandom();
+    Object.defineProperty(randomModule, "__wanim_module_name__", {value: "random", configurable: true});
+    globals.random = randomModule;
     // Python's `math` module (see `python_math.ts`): `import math` and
     // `from math import ...` are stripped by `preprocess.ts`, and the
     // module object is provided here as a global instead.
-    globals.math = buildPythonMath();
+    const mathModule = buildPythonMath();
+    Object.defineProperty(mathModule, "__wanim_module_name__", {value: "math", configurable: true});
+    globals.math = mathModule;
     // Python's `itertools` module (see `python_itertools.ts`):
     // `import itertools` and `from itertools import ...` are stripped by
     // `preprocess.ts`, and the module object is provided here as a global
     // instead.
-    globals.itertools = buildPythonItertools();
+    const itertoolsModule = buildPythonItertools();
+    Object.defineProperty(itertoolsModule, "__wanim_module_name__", {value: "itertools", configurable: true});
+    globals.itertools = itertoolsModule;
     globals.ρσ_op_add = pythonAdd;
     globals.ρσ_op_sub = pythonSub;
     globals.ρσ_op_mul = pythonMul;
@@ -6920,6 +7043,7 @@ export function createRuntimeCore(deps: RuntimeDeps) {
     globals.ρσ_op_le = pythonLe;
     globals.ρσ_op_ge = pythonGe;
     globals.ρσ_getdot = getDot;
+    globals.ρσ_call_attr = pythonCallable;
     // Python builtins rapydscript's baselib does not provide.  `min` and
     // `max` come from baselib; `round` has no JS equivalent that
     // matches CPython's banker's rounding / `ndigits` argument.  `abs` comes
@@ -7037,6 +7161,7 @@ export function createRuntimeCore(deps: RuntimeDeps) {
     wanReversed,
     wanSpread,
     getDot,
+    pythonCallable,
     resolveImportModule,
     makePythonImport,
   };

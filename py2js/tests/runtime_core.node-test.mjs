@@ -515,8 +515,14 @@ check("ρσ_getdot reads primitive methods on the sandbox realm", () => {
     symbol: sandbox.Symbol.prototype,
   });
 
-  // The regression: the raw host helper does not see the sandbox's prototype.
-  assert.equal(hostGetDot("x", "rstrip"), undefined);
+  // The raw host helper does not see the sandbox's prototype.  It reports the
+  // miss as a Python AttributeError instead of handing back `undefined`.
+  assert.throws(
+    () => hostGetDot("x", "rstrip"),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message === "'str' object has no attribute 'rstrip'",
+  );
   // String methods are found and bound to their receiver.  This is the exact
   // shape of the blog formatter: f"{val:.2f}".rstrip("0").rstrip(".").
   assert.equal(getDot("  hi  ", "strip")(), "hi");
@@ -1331,6 +1337,83 @@ check("getDot reproduces Mobject get_/set_/AttributeError fallbacks without a Pr
   assert.equal(core2.getDot(mob, "length"), 2);
   assert.equal(core2.getDot(mob, "0"), mob);
   assert.equal(core2.getDot(mob, "1"), mob.submobjects[0]);
+});
+
+check("getDot raises a named AttributeError for a missing attribute", () => {
+  class SceneLike {
+    construct() {}
+  }
+  const scene = new SceneLike();
+  assert.throws(
+    () => core.getDot(scene, "get_background_grid")(),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message ===
+        "'SceneLike' object has no attribute 'get_background_grid'",
+  );
+  assert.throws(
+    () => core.getDot(null, "anything"),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message === "'NoneType' object has no attribute 'anything'",
+  );
+  assert.throws(
+    () => core.getDot({}, "missing"),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message === "'Object' object has no attribute 'missing'",
+  );
+  // A deliberately undefined own property still reads as present.
+  const holder = {present: undefined};
+  assert.equal(core.getDot(holder, "present"), undefined);
+
+  // wanim class wrappers and module facades use Python's names in the message.
+  class NativeCircle {}
+  const wrappedCircle = function () {};
+  wrappedCircle.__wrapped_native__ = NativeCircle;
+  assert.throws(
+    () => core.getDot(wrappedCircle, "no_such_static"),
+    /'NativeCircle' object has no attribute 'no_such_static'/,
+  );
+  const fakeModule = {__wanim_module_name__: "numpy"};
+  assert.throws(
+    () => core.getDot(fakeModule, "no_such_function"),
+    /module 'numpy' has no attribute 'no_such_function'/,
+  );
+});
+
+check("pythonCallable rejects non-callable attribute values with the attribute name", () => {
+  const fn = () => 1;
+  assert.equal(core.pythonCallable(fn, "method"), fn);
+  assert.throws(
+    () => core.pythonCallable(3.5, "radius"),
+    (error) =>
+      error.name === "TypeError" &&
+      error.message === "'float' object is not callable (attribute 'radius')",
+  );
+});
+
+check("primitive getDot errors name the primitive type", () => {
+  const getDot = makePrimitiveAwareGetDot(core.getDot, {
+    string: String.prototype,
+    number: Number.prototype,
+    boolean: Boolean.prototype,
+    bigint: BigInt.prototype,
+    symbol: Symbol.prototype,
+  });
+  assert.equal(getDot("abc", "length"), 3);
+  assert.throws(
+    () => getDot("abc", "no_such_string_method"),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message === "'str' object has no attribute 'no_such_string_method'",
+  );
+  assert.throws(
+    () => getDot(2, "no_such_number_method"),
+    (error) =>
+      error.name === "AttributeError" &&
+      error.message === "'int' object has no attribute 'no_such_number_method'",
+  );
 });
 
 check("pythonSplice dispatches slice stores through __setitem__", () => {

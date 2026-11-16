@@ -3473,3 +3473,44 @@ index 9ba4097..cd91f0b 100644
              });
          }
      }
+diff --git a/src/output/operators.pyj b/src/output/operators.pyj
+--- a/src/output/operators.pyj
++++ b/src/output/operators.pyj
+@@ -3,10 +3,10 @@
+ from __python__ import hash_literals
+ 
+ from ast import (
+-    AST_Array, AST_Assign, AST_BaseCall, AST_Binary, AST_Conditional,
+-    AST_Dot, AST_ItemAccess, AST_Number, AST_Object, AST_Return, AST_Seq,
+-    AST_Set, AST_SimpleStatement, AST_Statement, AST_String, AST_Sub,
+-    AST_Symbol, AST_SymbolRef, AST_Unary, is_node_type
++    AST_Array, AST_Assign, AST_BaseCall, AST_Binary, AST_Call,
++    AST_Conditional, AST_Dot, AST_ItemAccess, AST_Number, AST_Object,
++    AST_Return, AST_Seq, AST_Set, AST_SimpleStatement, AST_Statement,
++    AST_String, AST_Sub, AST_Symbol, AST_SymbolRef, AST_Unary, is_node_type
+ )
+ from output.loops import unpack_tuple, is_item_target, print_item_store
+ 
+@@ -32,11 +32,22 @@
+         # method read (`ApplyMethod(square.scale, ...)`, updaters) comes back
+         # as a Python bound method carrying `__self__`/`__func__`.  Non-function
+         # values and functions without an Mobject receiver pass through.
++        # A callee is additionally checked by ρσ_call_attr: calling a plain
++        # attribute (`mob.radius()`, `self.camera()`) used to surface as
++        # `ρσ_getdot(...) is not a function`; now it raises a Python TypeError
++        # naming the value type and attribute.
++        is_callee = is_node_type(p, AST_Call) and p.expression is self
++        if is_callee:
++            output.print('ρσ_call_attr(')
+         output.print('ρσ_getdot(')
+         expr.print(output)
+         output.comma()
+         output.print('"' + output.make_name(self.property) + '"')
+         output.print(')')
++        if is_callee:
++            output.comma()
++            output.print('"' + output.make_name(self.property) + '"')
++            output.print(')')
+         return
+     if not skip_expression:
+         expr.print(output)
