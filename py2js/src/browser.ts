@@ -22,6 +22,7 @@
 import * as wanim from "../../dist/index.js";
 import * as np from "numpy-ts";
 import { compilePython } from "./compiler.js";
+import type { VideoPlayerOptions, VideoPlayer } from "../../src/interactive/video.js";
 import {
   createRuntimeCore,
   installPythonShims,
@@ -204,7 +205,8 @@ export interface RunPythonOptions {
   quality?: string;
   /**
    * Presentation pacing supplied by the host: `normal` (default), `slides`,
-   * `two-view`, or `animation` (loop the animation only).
+   * `two-view`, `animation` (loop the animation only), or `video` (returns a
+   * `VideoPlayer` controller immediately without waiting for playback end).
    */
   mode?: string;
   /**
@@ -488,4 +490,92 @@ function isInteractiveSceneClass(value: unknown): boolean {
   const proto = (value as { prototype?: unknown }).prototype;
   if (proto === undefined || proto === null || typeof proto !== "object") return false;
   return proto instanceof (wanim as Any).InteractiveScene;
+}
+
+export interface PreparedVideoSession {
+  wanim: Any;
+  sceneName: string;
+  sceneNames: string[];
+  sceneClass: new (...args: Any[]) => Any;
+  sceneClasses: Array<[string, new (...args: Any[]) => Any]>;
+  createVideoPlayer(canvas: HTMLCanvasElement, overrides?: Partial<VideoPlayerOptions>): VideoPlayer;
+  dispose(): void;
+}
+
+/**
+ * Compile Python once and return a long-lived handle for creating `VideoPlayer`
+ * instances over its `Scene` classes. Unlike `runPythonOnCanvas` this keeps the
+ * hidden iframe sandbox alive across rebuilds/seeks until `dispose()` is called,
+ * and never starts playback itself.
+ */
+export async function prepareVideoScene(
+  source: string,
+  options: RunPythonOptions = {},
+): Promise<PreparedVideoSession> {
+  const { js, numpyNames } = await compilePython(source);
+  await applyPreload(source, options);
+  const runtime = buildRuntime();
+  for (const name of numpyNames) {
+    if (name === "*") Object.assign(runtime.globals, runtime.np);
+    else if (name in runtime.np) runtime.globals[name] = runtime.np[name];
+  }
+  const sandbox = createSandbox(runtime);
+  try {
+    sandbox.win.eval(js);
+    try {
+      const splice = (runtime.globals as Any)?.["ρσ_splice"];
+      if (typeof splice === "function") sandbox.win["ρσ_splice"] = splice;
+    } catch {
+      /* keep baselib splice */
+    }
+    const scenes = discoverScenes(sandbox.win, sandbox.injected);
+    let selected = orderedScenes(scenes, source);
+    if (selected.length === 0) throw new Error("No Scene subclass found in the code.");
+    if (options.sceneName !== undefined && options.sceneName !== "") {
+      selected = selected.filter(([name]) => name === options.sceneName);
+      if (selected.length === 0) {
+        throw new Error(`Scene '${options.sceneName}' not found in code.`);
+      }
+    }
+    const players = new Set<VideoPlayer>();
+    let disposed = false;
+    const PlayerCtor = (wanim as Any).VideoPlayer as new (
+      sceneClass: Any,
+      canvas: HTMLCanvasElement,
+      opts?: VideoPlayerOptions,
+    ) => VideoPlayer;
+    return {
+      wanim,
+      sceneName: selected[0]![0],
+      sceneNames: selected.map(([name]) => name),
+      sceneClass: selected[0]![1],
+      sceneClasses: selected,
+      createVideoPlayer(canvas: HTMLCanvasElement, overrides: Partial<VideoPlayerOptions> = {}) {
+        if (disposed) throw new Error("Video session already disposed.");
+        const merged: VideoPlayerOptions = {
+          quality: options.quality ?? "-qm",
+          theme: options.theme,
+          ...overrides,
+        };
+        const player = new PlayerCtor(selected[0]![1], canvas, merged);
+        players.add(player);
+        const originalDestroy = player.destroy.bind(player);
+        player.destroy = () => {
+          originalDestroy();
+          players.delete(player);
+        };
+        return player;
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        for (const player of [...players]) player.destroy();
+        players.clear();
+        sandbox.frame.remove();
+      },
+    };
+  } catch (error) {
+    sandbox.frame.remove();
+    throw error;
+  }
 }

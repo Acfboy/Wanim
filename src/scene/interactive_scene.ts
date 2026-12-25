@@ -76,6 +76,50 @@ export interface TwoViewPlan {
 type PhaseKind = "blueprint" | "construct";
 type Phase = PresentationPhase;
 
+/**
+ * Lightweight proxy handed to a reaction callback while its mobject is part of
+ * a running animation.  Reading properties (getters, fields) reads the live
+ * mobject; mutating method calls run on both the reference mobjects (so future
+ * animation frames pick up the change) and the live mobject (so callers that
+ * chain or inspect immediately still see consistent results, before the next
+ * `interpolate` refreshes the live mobject from those references).
+ */
+function makeReactionTargetProxy(target: Mobject, refs: Mobject[]): Mobject {
+  const targets = [target, ...refs.filter((ref) => ref !== target)];
+  const proxy = new Proxy(target, {
+    get(obj, prop) {
+      const value = Reflect.get(obj, prop, obj);
+      if (typeof value !== "function") return value;
+      const name = String(prop);
+      if (
+        name.startsWith("get_") ||
+        name.startsWith("is_") ||
+        name.startsWith("__") ||
+        name === "copy" ||
+        name === "toString" ||
+        name === "valueOf" ||
+        name === "constructor"
+      ) {
+        return (value as (...args: unknown[]) => unknown).bind(obj);
+      }
+      return (...args: unknown[]) => {
+        let last: unknown = target;
+        for (const item of targets) {
+          const fn = (item as unknown as Record<string | symbol, unknown>)[prop];
+          if (typeof fn !== "function") continue;
+          try {
+            last = (fn as (...a: unknown[]) => unknown).apply(item, args);
+          } catch {
+            /* one reference copy must not block the others */
+          }
+        }
+        return last === target || targets.includes(last as Mobject) ? proxy : last;
+      };
+    },
+  });
+  return proxy as Mobject;
+}
+
 export interface InteractiveSceneOptions extends SceneConstructorOptions {
   /** Environment services; defaults to a headless {@link NullInteractiveHost}. */
   host?: InteractiveHost;
@@ -92,6 +136,13 @@ export class InteractiveScene extends Scene {
    * pointer over a control cannot change the demo mid-loop.
    */
   interaction_enabled = true;
+  /**
+   * Optional host gate deciding whether controls accept input outside a
+   * blueprint phase (used by video mode to allow dragging while paused and
+   * while playing a blueprint, but lock controls during a playing construct).
+   * `null` keeps the stock rule (`blueprint` phase only).
+   */
+  interaction_gate: (() => boolean) | null = null;
   /**
    * Default for the player driving this scene directly (`render()`): pause
    * after every phase.  A multi-scene presentation passes its own value.
@@ -848,7 +899,12 @@ export class InteractiveScene extends Scene {
    * are inert, like every reaction.
    */
   private mark_input(): void {
-    if (this._phaseKind === "blueprint") this._reactionsPending = true;
+    if (
+      this._phaseKind === "blueprint" ||
+      (this.interaction_gate !== null && this.interaction_gate())
+    ) {
+      this._reactionsPending = true;
+    }
   }
 
   /**
@@ -904,6 +960,55 @@ export class InteractiveScene extends Scene {
       this.observe_control_input(this._controlsCache);
     }
     return this._controlsCache;
+  }
+
+  /** Public read of the scene's interactive controls (populates the cache). */
+  get_interactive_controls(): Array<Mobject & InteractiveControl> {
+    return this.interactive_controls();
+  }
+
+  /**
+   * Run every reaction once.  When `target_map` maps a mobject to the reference
+   * mobjects of an active animation (e.g. `starting_mobject` and target
+   * submobjects), geometric writes made through the reaction's `m` argument
+   * are forwarded to those reference mobjects as well, so a user's paused
+   * slider adjustment keeps affecting the animation after playback resumes.
+   */
+  apply_reactions_with_targets(target_map: Map<Mobject, Mobject[]> | null = null): void {
+    for (const mobject of this.interactive_family()) {
+      const reactions = mobject.reactions as Array<(mobject: Mobject) => void>;
+      if (reactions.length === 0) continue;
+      const refs = target_map?.get(mobject);
+      for (const reaction of reactions) {
+        if (refs !== undefined && refs.length > 0) {
+          reaction(makeReactionTargetProxy(mobject, refs));
+        } else {
+          reaction(mobject);
+        }
+      }
+    }
+    for (const reaction of this.reactions) reaction(this);
+  }
+
+  /**
+   * End any in-flight control drag, hover highlight or inline number edit
+   * (video-mode restore transitions call this before animating values back).
+   */
+  end_control_interaction(): void {
+    this._activeControl = null;
+    this.clear_hover();
+    this.interactive_host.endTextEdit();
+    this.on_interaction_reset();
+    if (typeof document !== "undefined") {
+      const active = document.activeElement as HTMLElement | null;
+      if (
+        active !== null &&
+        typeof active.blur === "function" &&
+        (active.tagName === "TEXTAREA" || active.tagName === "INPUT")
+      ) {
+        active.blur();
+      }
+    }
   }
 
   /**
@@ -965,12 +1070,16 @@ export class InteractiveScene extends Scene {
    * animations never compete with user input.
    */
   protected handle_pointer_down(point: number[], event?: PointerEvent): void {
-    if (!this.interaction_enabled || this._phaseKind !== "blueprint") return;
+    if (!this.interaction_enabled) return;
+    const controlsAllowed =
+      this._phaseKind === "blueprint" ||
+      (this.interaction_gate !== null && this.interaction_gate());
+    if (!controlsAllowed) return;
     this.mark_input();
     const control = this.find_control_at(point);
     if (control === null) {
       this.clear_hover();
-      this.on_background_pointer_down(point, event);
+      if (this._phaseKind === "blueprint") this.on_background_pointer_down(point, event);
       return;
     }
     this.set_hovered_control(control, point);
@@ -985,7 +1094,16 @@ export class InteractiveScene extends Scene {
       this._activeControl.on_drag(point, { host: this.interactive_host, camera: this.camera });
       return;
     }
-    if (this._phaseKind !== "blueprint") return;
+    const controlsAllowed =
+      this._phaseKind === "blueprint" ||
+      (this.interaction_gate !== null && this.interaction_gate());
+    if (!controlsAllowed) return;
+    if (this._phaseKind !== "blueprint") {
+      const hovered = this.find_control_at(point);
+      if (hovered === null && this._hoveredControl === null) return;
+      this.set_hovered_control(hovered, point);
+      return;
+    }
     this.mark_input();
     this.update_hover(point);
     this.on_background_pointer_move(point, event);
@@ -1003,7 +1121,9 @@ export class InteractiveScene extends Scene {
       if (event !== undefined) this.update_hover(this.point_from_event(this.interactive_host, event));
       return;
     }
-    if (this._phaseKind !== "blueprint") return;
+    if (this._phaseKind !== "blueprint" && !(this.interaction_gate !== null && this.interaction_gate())) {
+      return;
+    }
     this.mark_input();
     this.on_background_pointer_up(event);
   }

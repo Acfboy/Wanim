@@ -445,34 +445,45 @@ export class JSONCairoRenderer {
     // so the args are passed through intact (mirrors Python's
     // `renderer.play(scene, *args, **kwargs)`).
     scene.compile_animation_data(...(args as Array<never>));
+    const videoHooks = scene.video_hooks;
+    const beforeResult = videoHooks?.before_play(scene, scene.duration, this.skip_animations);
 
-    if (this.skip_animations) {
-      this.time += scene.duration;
-    }
-    this.file_writer.add_partial_movie_file(null);
+    const runBody = (): void | Promise<void> => {
+      if (this.skip_animations) {
+        this.time += scene.duration;
+      }
+      this.file_writer.add_partial_movie_file(null);
 
-    this.file_writer.begin_animation(!this.skip_animations);
-    scene.begin_animations();
+      this.file_writer.begin_animation(!this.skip_animations);
+      scene.begin_animations();
 
-    // Save a static image, to avoid rendering non moving objects.
-    this.save_static_frame_data(scene, scene.static_mobjects);
+      // Save a static image, to avoid rendering non moving objects.
+      this.save_static_frame_data(scene, scene.static_mobjects);
 
-    const finish = (): void => {
-      this.file_writer.end_animation(!this.skip_animations);
-      this.num_plays += 1;
+      const finish = (): void => {
+        this.file_writer.end_animation(!this.skip_animations);
+        this.num_plays += 1;
+        videoHooks?.after_play(scene, scene.run_aborted() || this.skip_animations);
+      };
+
+      let internal: void | Promise<void> = undefined;
+      if (scene.is_current_animation_frozen_frame()) {
+        if (videoHooks) {
+          internal = videoHooks.play_static_wait(scene, scene.duration);
+        } else {
+          this.update_frame(scene, scene.moving_mobjects);
+          this.freeze_current_frame(scene.duration);
+        }
+      } else {
+        internal = scene.play_internal();
+      }
+      if (is_thenable(internal)) {
+        return Promise.resolve(internal).then(finish);
+      }
+      finish();
     };
-
-    let internal: void | Promise<void> = undefined;
-    if (scene.is_current_animation_frozen_frame()) {
-      this.update_frame(scene, scene.moving_mobjects);
-      this.freeze_current_frame(scene.duration);
-    } else {
-      internal = scene.play_internal();
-    }
-    if (is_thenable(internal)) {
-      return Promise.resolve(internal).then(finish);
-    }
-    finish();
+    if (is_thenable(beforeResult)) return Promise.resolve(beforeResult).then(runBody);
+    return runBody();
   }
 
   save_static_frame_data(_scene: Scene, _staticMobjects: Iterable<Mobject>): null {

@@ -8,7 +8,7 @@
  */
 
 /** How a presentation is paced. */
-export type PresentationMode = "normal" | "slides" | "two-view" | "animation";
+export type PresentationMode = "normal" | "slides" | "two-view" | "animation" | "video";
 
 /** Colour theme supplied by the embedder. */
 export type PresentationTheme = "light" | "dark";
@@ -32,6 +32,7 @@ export function normalize_presentation_mode(value: unknown): PresentationMode | 
   if (text === "slides" || text === "slide" || text === "slideshow") return "slides";
   if (text === "two-view" || text === "twoview" || text === "two") return "two-view";
   if (text === "animation" || text === "loop" || text === "animated") return "animation";
+  if (text === "video" || text === "video-mode") return "video";
   return undefined;
 }
 

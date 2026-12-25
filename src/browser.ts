@@ -37,6 +37,7 @@ import {
   type TwoViewState,
   type WanimMessage,
 } from "./interactive/two_view.js";
+import { VideoPlayer, type VideoPlayerOptions } from "./interactive/video.js";
 import {
   normalize_presentation_mode,
   normalize_presentation_theme,
@@ -295,6 +296,101 @@ export type PresentationController = ScenePresentation | TwoViewPresentation;
 export interface BrowserPresentationResult extends BrowserRenderResult {
   /** Navigation handle: `next()`, `previous()`, `replay()`, `restart()`. */
   controller: PresentationController;
+  /** Present when `mode === "video"`: the underlying `VideoPlayer`. */
+  video?: VideoPlayer;
+}
+
+export interface BrowserVideoOptions extends BrowserRenderOptions {
+  mode?: "video";
+  /** Start playing right after timeline discovery (default true). */
+  autoplay?: boolean;
+  settings?: VideoPlayerOptions["settings"];
+  initialRecords?: VideoPlayerOptions["initial_records"];
+  onVideoStateChange?: VideoPlayerOptions["on_state_change"];
+  onTimeUpdate?: VideoPlayerOptions["on_time_update"];
+  onVideoError?: VideoPlayerOptions["on_error"];
+  getKv?: VideoPlayerOptions["get_kv"];
+}
+
+/**
+ * Run a single scene under `mode: "video"` with a timeline controller owned by
+ * the host. Resolves as soon as the player is ready (timeline dry-run and
+ * initial position), not when playback finishes.
+ */
+async function render_video_to_canvas(
+  sceneClasses: SceneConstructor[],
+  canvas: HTMLCanvasElement,
+  options: BrowserPresentationOptions,
+): Promise<BrowserPresentationResult> {
+  const domHost = typeof document !== "undefined" ? new DomInteractiveHost(canvas) : null;
+  const host: InteractiveHost = domHost ?? new NullInteractiveHost();
+  const instanceId = options.instanceId ?? `wanim-video-${nextPresentationId++}`;
+  const videoOpts = options as BrowserPresentationOptions & BrowserVideoOptions;
+  const player = new VideoPlayer(sceneClasses[0]!, canvas, {
+    quality: options.quality,
+    fps: options.fps,
+    background: options.background,
+    theme: options.theme,
+    autoplay: videoOpts.autoplay ?? true,
+    host,
+    settings: videoOpts.settings,
+    initial_records: videoOpts.initialRecords,
+    on_state_change: videoOpts.onVideoStateChange,
+    on_time_update: videoOpts.onTimeUpdate,
+    on_error: videoOpts.onVideoError,
+    on_message: (message) => {
+      options.onMessage?.({
+        id: instanceId,
+        key: message.key,
+        value: message.value,
+        scene: sceneClasses[0]!.name,
+        sceneIndex: 0,
+        pageIndex: 0,
+        phaseKind: "construct",
+      });
+    },
+    get_kv: videoOpts.getKv,
+    on_scene_ready: (scene) => {
+      options.onSceneReady?.(scene);
+      options.onSceneActivated?.(scene, 0, sceneClasses[0]!);
+    },
+  });
+  const adapter = {
+    next: () => {
+      const plays = player.timeline.plays;
+      const t = player.currentTime;
+      const nextPlay = plays.find((p) => p.start > t + 1e-3);
+      if (nextPlay) void player.seek(nextPlay.start, { autoplay: true });
+    },
+    previous: () => {
+      const plays = player.timeline.plays;
+      const t = player.currentTime;
+      const currentIdx = player.timeline.plays.findIndex((p) => p.start > t + 1e-3);
+      const idx = Math.max(0, (currentIdx < 0 ? plays.length : currentIdx) - 2);
+      if (plays.length > 0) void player.seek(plays[idx]!.start, { autoplay: true });
+    },
+    replay: () => void player.seek(0, { autoplay: true }),
+    restart: () => void player.seek(0, { autoplay: true }),
+    abort: () => {
+      player.destroy();
+      domHost?.dispose();
+    },
+    run: () => undefined,
+    video: player,
+  };
+  options.signal?.addEventListener("abort", () => adapter.abort(), { once: true });
+  options.onController?.(adapter as unknown as PresentationController);
+  await player.ready;
+  const cam = (player as unknown as { renderer?: { camera?: Camera } | null }).renderer?.camera;
+  return {
+    stats: { frames: 0, recordCount: 0, extractMs: 0, serializeMs: 0, drawMs: 0, playMs: 0, totalMs: 0 },
+    frames: [],
+    meta: cam
+      ? make_meta(cam, 0, 0)
+      : { width: canvas.width, height: canvas.height, frame_rate: config.frame_rate as number, background_color: "#000000", background_opacity: 1, num_frames: 0, num_plays: 0 },
+    controller: adapter as unknown as PresentationController,
+    video: player,
+  };
 }
 
 /**
@@ -316,6 +412,9 @@ export async function render_presentation_to_canvas(
 ): Promise<BrowserPresentationResult> {
   if (sceneClasses.length === 0) {
     throw new Error("render_presentation_to_canvas requires at least one Scene class");
+  }
+  if (normalize_presentation_mode(options.mode) === "video") {
+    return render_video_to_canvas(sceneClasses, canvas, options);
   }
   apply_quality(options.quality ?? "-qm");
   const pixelRatio = resolve_pixel_ratio(options.pixelRatio);
