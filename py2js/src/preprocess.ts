@@ -168,7 +168,13 @@ export function expandLeadingTabs(source: string, tabSize = 4): string {
       }
     }
   }
-  return lines.join("\n");
+  // rapydscript's parse_whitespace treats trailing spaces at EOF that are not
+  // followed by a newline as an indentation token ("2 spaces" vs an 8-space
+  // block), raising a spurious "Inconsistent indentation" reported at the end
+  // of the last code line. Collapse trailing blank space-only lines to a single
+  // clean newline; this never affects valid Python semantics or line numbers
+  // of code lines.
+  return lines.join("\n").replace(/(?:\r?\n[ \t]*)+$/, "\n");
 }
 
 export function preprocessImports(source: string): PreprocessResult {

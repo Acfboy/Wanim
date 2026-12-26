@@ -203,4 +203,11 @@ check("preprocessImports strips leading tabs without shifting line numbers", () 
   assert.ok(r.code.includes("class A:\n    def run(self):\n        self.pause()\n"), r.code);
 });
 
+
+check("trailing spaces on blank lines at EOF are stripped (prevents spurious indent error)", () => {
+  const r = preprocessImports("class A:\n    def x(self):\n        self.pause()\n  ");
+  assert.ok(!r.code.endsWith(" ") && r.code.endsWith("\n"), JSON.stringify(r.code.slice(-20)));
+  assert.ok(r.code.includes("        self.pause()\n"));
+});
+
 console.log(`\n${passed} tests passed`);
