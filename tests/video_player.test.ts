@@ -207,6 +207,36 @@ describe("VideoPlayer", () => {
     player.destroy();
   });
 
+  test("a paused click that barely nudges a control snaps back instead of stalling", async () => {
+    const loop = createManualFrameLoop();
+    class BarelyNudged extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 5], init_value: 1 });
+      circle = new Circle({ radius: 1 });
+      override blueprint(): void {
+        this.add(this.circle, this.slider);
+      }
+      override async construct(): Promise<void> {
+        await this.play(new Create(this.circle, { run_time: 2 }));
+      }
+    }
+    const player = new VideoPlayer(BarelyNudged, makeCanvas(), { ...loop.opts, autoplay: true });
+    await player.ready;
+    await loop.pumpUntil(() => player.currentTime >= 0.8);
+    player.pause();
+    const scene = (player as unknown as { scene: BarelyNudged }).scene;
+    // The click lands one pixel away from the knob: a real but invisible edit.
+    userSet(scene.slider as never, 1.001);
+    await loop.pump(2);
+    expect(player.get_user_input_records()).toHaveLength(1);
+
+    player.play();
+    await loop.pump(1);
+    // No visible restore transition, and the value is back at the baseline.
+    expect(player.state).toBe("playing");
+    expect(scene.slider.get_value()).toBeCloseTo(1, 3);
+    player.destroy();
+  });
+
   test("preserve_pause_input=true keeps paused edits and seeks bring recorded edits back", async () => {
     const loop = createManualFrameLoop();
     let externalKv = -99;

@@ -54,6 +54,12 @@ import { is_thenable } from "../utils/scheduler.js";
 /** Hardcoded timing/threshold rules for video mode (seconds). */
 export const PAUSE_RESTORE_DURATION = 0.4;
 export const RUNNING_DEVIATION_THRESHOLD = 0.1;
+/**
+ * Paused edits below this normalized deviation are snapped back instantly
+ * instead of running the visible restore tween: a plain click can nudge a
+ * slider by a pixel, and stalling playback for that is not worth it.
+ */
+export const PAUSE_RESTORE_SNAP_THRESHOLD = 0.01;
 export const RUNNING_RESTORE_DURATION = 0.4;
 
 export type VideoPlayerState =
@@ -1177,17 +1183,24 @@ export class VideoPlayer implements VideoController {
     const ctx = this.run;
     if (!ctx) return;
 
-    const needsRestore =
-      !this.preservePauseInputFromCode() &&
-      (ctx.userEditedSincePause || this.max_deviation() > 1e-4);
-    if (needsRestore) {
-      ctx.scheduler?.set_paused(true);
-      if (is_interactive_scene(ctx.scene)) ctx.scene.end_control_interaction();
-      this.set_state("transition");
-      const from = this.snapshot_controls();
-      const to = [...ctx.baselineBeforePause];
-      await this.run_value_tween(ctx, from, to, PAUSE_RESTORE_DURATION);
-      if (this.destroyed || this.run !== ctx) return;
+    // Only an actual value change needs restoring. A click that merely presses
+    // a control (without moving it) must not stall playback behind a tween.
+    const from = this.snapshot_controls();
+    const to = [...ctx.baselineBeforePause];
+    const deviation = this.max_distance(from, to);
+    if (!this.preservePauseInputFromCode() && deviation > 0) {
+      if (deviation > PAUSE_RESTORE_SNAP_THRESHOLD) {
+        ctx.scheduler?.set_paused(true);
+        if (is_interactive_scene(ctx.scene)) ctx.scene.end_control_interaction();
+        this.set_state("transition");
+        await this.run_value_tween(ctx, from, to, PAUSE_RESTORE_DURATION);
+        if (this.destroyed || this.run !== ctx) return;
+      } else if (is_interactive_scene(ctx.scene)) {
+        const scene = ctx.scene;
+        this.with_programmatic(() => scene.presentation_set_control_values(to));
+        this.run_reaction_pass(ctx);
+        this.render_frame(ctx);
+      }
       this.skip_records_up_to(this._timelineTime);
     }
 
@@ -1265,11 +1278,15 @@ export class VideoPlayer implements VideoController {
 
   private max_deviation(): number {
     if (!this.run || this.run.expectedValues.length === 0) return 0;
-    const current = this.snapshot_controls();
+    return this.max_distance(this.snapshot_controls(), this.run.expectedValues);
+  }
+
+  /** Largest per-control normalized distance between two value snapshots. */
+  private max_distance(current: unknown[], expected: unknown[]): number {
     const controls = this.control_list();
     let max = 0;
-    for (let i = 0; i < this.run.expectedValues.length; i += 1) {
-      const d = values_distance(current[i], this.run.expectedValues[i], controls[i]);
+    for (let i = 0; i < Math.max(current.length, expected.length); i += 1) {
+      const d = values_distance(current[i], expected[i], controls[i]);
       if (d > max) max = d;
     }
     return max;
