@@ -113,8 +113,66 @@ function normalize(line: string): string {
   return line.replace(/\s+/g, " ").trim();
 }
 
-export function preprocessImports(source: string): PreprocessResult {
+/**
+ * Expand leading-indentation tabs to spaces using Python's `expandtabs(4)`
+ * tab-stop semantics: a tab at column 0 becomes 4 spaces, and a tab after 2
+ * spaces advances to column 4 (2 more spaces). Only leading whitespace outside
+ * triple-quoted strings is touched, so tabs inside string literals and
+ * mid-line spacing keep their exact values.
+ *
+ * Why: RapydScript's indentation stack compares leading-whitespace strings by
+ * exact prefix (`tokenizer.pyj` `test_indent_token`), so mixing spaces with a
+ * literal `\t` raises "Inconsistent indentation" while normal Python code
+ * treats tabs as tab stops of 4.
+ */
+export function expandLeadingTabs(source: string, tabSize = 4): string {
+  const tab = Math.max(1, Math.floor(tabSize));
   const lines = source.split("\n");
+  let triple: string | null = null;
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (triple === null) {
+      const match = /^[ \t]+/.exec(line);
+      if (match) {
+        let col = 0;
+        let prefix = "";
+        for (const ch of match[0]) {
+          if (ch === " ") {
+            prefix += " ";
+            col += 1;
+          } else {
+            const spaces = tab - (col % tab);
+            prefix += " ".repeat(spaces);
+            col += spaces;
+          }
+        }
+        lines[i] = prefix + line.slice(match[0].length);
+      }
+    }
+    // Track triple-quoted string state on the line so indentation inside
+    // multiline strings/docstrings is never rewritten.
+    for (let j = 0; j < line.length; j += 1) {
+      const ch = line[j];
+      if (ch === "\\") {
+        j += 1;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const delim = ch.repeat(3);
+        if (line.startsWith(delim, j)) {
+          if (triple === null) triple = delim;
+          else if (triple === delim) triple = null;
+          else continue;
+          j += 2;
+        }
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+export function preprocessImports(source: string): PreprocessResult {
+  const lines = expandLeadingTabs(source, 4).split("\n");
   const out: string[] = [];
   const numpyNames: string[] = [];
   const stripped: string[] = [];

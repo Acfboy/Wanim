@@ -9,6 +9,7 @@ import {
   formatUnsupportedImportError,
   preprocessImports,
   unsupportedImportError,
+  expandLeadingTabs,
 } from "../dist/preprocess.js";
 
 let passed = 0;
@@ -181,6 +182,25 @@ check("formatUnsupportedImportError mentions module, line and text", () => {
   assert.ok(msg.includes("import os"));
   assert.ok(msg.includes("from manim import *"));
   assert.ok(msg.includes("import numpy as np"));
+});
+
+
+check("leading tabs expand to 4-space tab stops (Python expandtabs(4))", () => {
+  assert.equal(expandLeadingTabs("\tself.play()\n\t\tself.wait(1)\n"), "    self.play()\n        self.wait(1)\n");
+  assert.equal(expandLeadingTabs("  \tself.play()\n"), "    self.play()\n");
+  assert.equal(expandLeadingTabs("        \tself.play()\n"), "            self.play()\n");
+});
+
+check("tabs inside triple-quoted strings and string literals stay untouched", () => {
+  const src = 's = """\n\tinside doc\n"""\n\tx = 1\nlit = "\\t"\n';
+  const expected = 's = """\n\tinside doc\n"""\n    x = 1\nlit = "\\t"\n';
+  assert.equal(expandLeadingTabs(src), expected);
+});
+
+check("preprocessImports strips leading tabs without shifting line numbers", () => {
+  const code = "from manim import *\nclass A:\n\tdef run(self):\n\t\tself.pause()\n";
+  const r = preprocessImports(code);
+  assert.ok(r.code.includes("class A:\n    def run(self):\n        self.pause()\n"), r.code);
 });
 
 console.log(`\n${passed} tests passed`);
