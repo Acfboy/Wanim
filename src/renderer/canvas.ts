@@ -1029,15 +1029,42 @@ function gradientColorStyle(
   rgbas: number[][],
   vmobject: VMobject,
 ): string | CanvasGradient {
-  if (rgbas.length === 0) return "rgba(0, 0, 0, 0)";
+  const first = rgbas[0];
+  if (first === undefined) return "rgba(0, 0, 0, 0)";
   const [startPoint, endPoint] = vmobject.get_gradient_start_and_end_points();
+  // NOTE: `get_gradient_start_and_end_points` returns two NDArrays, and
+  // `array([start, end])` does not stack NDArray objects (numpy-ts coerces
+  // them to NaN), so the projected endpoints used to come out as (0, 0)/(0, 0)
+  // for every gradient-coloured mobject.  Flatten to plain rows first.
   const transformed = pointRows(
-    camera.transform_points_pre_display(vmobject, array([startPoint, endPoint]) as NDArray),
+    camera.transform_points_pre_display(
+      vmobject,
+      array([
+        pointRows(startPoint, 3)[0] ?? [0, 0, 0],
+        pointRows(endPoint, 3)[0] ?? [0, 0, 0],
+      ]) as NDArray,
+    ),
     3,
   );
-  const p0 = transformed[0] ?? [0, 0];
-  const p1 = transformed[1] ?? [0, 0];
-  const gradient = ctx.createLinearGradient(p0[0] ?? 0, p0[1] ?? 0, p1[0] ?? 0, p1[1] ?? 0);
+  const p0 = transformed[0] ?? [];
+  const p1 = transformed[1] ?? [];
+  const x0 = p0[0] ?? 0;
+  const y0 = p0[1] ?? 0;
+  const x1 = p1[0] ?? 0;
+  const y1 = p1[1] ?? 0;
+  // A zero-length (or non-finite) CanvasGradient paints nothing -- the Canvas2D
+  // spec treats it as empty, while cairo paints a flat colour.  A mobject whose
+  // gradient axis collapses (e.g. a flat path, or a color list given to a
+  // `set_color` call) must stay visible, so fall back to the first stop.  Both
+  // guards matter: an unprojectable endpoint and a degenerate one.
+  if (
+    !Number.isFinite(x0) || !Number.isFinite(y0) ||
+    !Number.isFinite(x1) || !Number.isFinite(y1) ||
+    (x0 === x1 && y0 === y1)
+  ) {
+    return rgbaToCss(first);
+  }
+  const gradient = ctx.createLinearGradient(x0, y0, x1, y1);
   const last = rgbas.length - 1;
   for (let index = 0; index < rgbas.length; index += 1) {
     const offset = last === 0 ? 0 : index / last;

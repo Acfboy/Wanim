@@ -29,7 +29,8 @@ import { Cube } from "../src/mobject/three_d/three_dimensions.js";
 import { Camera } from "../src/camera/camera.js";
 import { ThreeDCamera } from "../src/camera/three_d_camera.js";
 import { VMobject } from "../src/mobject/types/vectorized_mobject.js";
-import { BLUE, DEGREES } from "../src/index.js";
+import { Matrix } from "../src/mobject/matrix.js";
+import { BLUE, DEGREES, GREEN, RED } from "../src/index.js";
 
 function cubic(a: number[], h1: number[], h2: number[], b: number[]): number[][] {
   return [a, h1, h2, b];
@@ -93,11 +94,13 @@ function mockContext(): {
   state: Record<string, unknown>;
   fillStyles: unknown[];
   drawImageArgs: unknown[][];
+  gradients: Array<{ from: number[]; to: number[]; stops: Array<[number, string]> }>;
 } {
   const calls: Call[] = [];
   const state: Record<string, unknown> = {};
   const fillStyles: unknown[] = [];
   const drawImageArgs: unknown[][] = [];
+  const gradients: Array<{ from: number[]; to: number[]; stops: Array<[number, string]> }> = [];
   const record = (name: string) => (...args: unknown[]) => {
     calls.push({ name, args: args.map(Number) });
   };
@@ -106,6 +109,7 @@ function mockContext(): {
     state,
     fillStyles,
     drawImageArgs,
+    gradients,
     setTransform: (...args: number[]) => {
       calls.push({ name: "setTransform", args });
       state.transform = args;
@@ -135,9 +139,18 @@ function mockContext(): {
       calls.push({ name: "drawImage", args: [] });
       drawImageArgs.push(args);
     },
-    createLinearGradient: () => ({ addColorStop: () => {} }),
+    createLinearGradient: (x0: number, y0: number, x1: number, y1: number) => {
+      const gradient = {
+        from: [x0, y0],
+        to: [x1, y1],
+        stops: [] as Array<[number, string]>,
+        addColorStop(offset: number, color: string) { gradient.stops.push([offset, color]); },
+      };
+      gradients.push(gradient);
+      return gradient;
+    },
   } as unknown as CanvasRenderingContext2D;
-  return { ctx, calls, state, fillStyles, drawImageArgs };
+  return { ctx, calls, state, fillStyles, drawImageArgs, gradients };
 }
 
 const pointRows = (value: unknown): number[][] => value as number[][];
@@ -213,6 +226,79 @@ describe("colorStyle", () => {
     const camera = new Camera();
     const style = colorStyle(ctx, camera, [[1, 0, 0, 1], [0, 0, 1, 1]], vmobject);
     expect(typeof style).toBe("object");
+  });
+
+  // Regression: the gradient endpoints used to be gathered with
+  // `array([startPoint, endPoint])` where both are NDArrays.  numpy-ts coerces
+  // NDArray objects to NaN, so the projected endpoints collapsed to (0, 0) and
+  // `createLinearGradient` received a zero-length axis -- which Canvas2D treats
+  // as an empty pattern, painting nothing.  Colour-list mobjects (and any
+  // multi-colour fill) silently disappeared.
+  test("gradient endpoints are finite and distinct", () => {
+    const { ctx, gradients } = mockContext();
+    const vmobject = new Square();
+    const camera = new Camera();
+    const style = colorStyle(ctx, camera, [[1, 0, 0, 1], [0, 0, 1, 1]], vmobject);
+    expect(typeof style).toBe("object");
+    expect(gradients).toHaveLength(1);
+    const gradient = gradients[0]!;
+    for (const value of [...gradient.from, ...gradient.to]) {
+      expect(Number.isFinite(value)).toBe(true);
+    }
+    expect(gradient.from).not.toEqual(gradient.to);
+    expect(gradient.stops.map(([, color]) => color)).toEqual([
+      "rgba(255, 0, 0, 1)",
+      "rgba(0, 0, 255, 1)",
+    ]);
+    expect(gradient.stops.map(([stop]) => stop)).toEqual([0, 1]);
+  });
+
+  test("a collapsed gradient axis falls back to the first stop", () => {
+    const { ctx, gradients } = mockContext();
+    const vmobject = new Square();
+    vmobject.get_gradient_start_and_end_points = () => [array([1, 1, 0]), array([1, 1, 0])];
+    const style = colorStyle(ctx, new Camera(), [[1, 0, 0, 1], [0, 0, 1, 1]], vmobject);
+    expect(style).toBe("rgba(255, 0, 0, 1)");
+    expect(gradients).toHaveLength(0);
+  });
+});
+
+describe("Matrix.set_column_colors (gradient-coloured glyphs stay visible)", () => {
+  // Reproduces the reported bug: a Python-legal colour list
+  // (`set_column_colors([RED, BLUE, GREEN])`, cf. manim's own
+  // SetColumnColorsExample) assigns a multi-stop gradient to the first column,
+  // whose glyphs then painted nothing because their gradient axis was
+  // degenerate.
+  test("colour-list argument keeps every glyph painted", () => {
+    const matrix = new Matrix([
+      [1, 0, 0],
+      [1, 1, 0],
+      [1, 1, 1],
+    ]);
+    matrix.set_column_colors([RED, BLUE, GREEN]);
+    expect(matrix.get_entries().submobjects).toHaveLength(9);
+
+    const { ctx, gradients } = mockContext();
+    const camera = new Camera();
+    let paintedLeaves = 0;
+    for (const entry of matrix.get_entries().submobjects as VMobject[]) {
+      for (const leaf of entry.family_members_with_points() as VMobject[]) {
+        if (leaf.get_num_points() === 0) continue;
+        paintedLeaves += 1;
+        drawVmobject(ctx, camera, leaf);
+      }
+    }
+    // Nine digits, each one glyph path.
+    expect(paintedLeaves).toBe(9);
+    // The three first-column glyphs are gradient filled (MathTex has no
+    // stroke, so the fill is the only gradient-styled paint).
+    expect(gradients).toHaveLength(3);
+    for (const gradient of gradients) {
+      for (const value of [...gradient.from, ...gradient.to]) {
+        expect(Number.isFinite(value)).toBe(true);
+      }
+      expect(gradient.from).not.toEqual(gradient.to);
+    }
   });
 });
 
