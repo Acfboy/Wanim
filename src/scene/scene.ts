@@ -240,12 +240,27 @@ export interface SceneConstructorOptions {
 export interface SceneVideoHooks {
   /** After animations compile and before the first frame runs (may be async). */
   before_play(scene: Scene, duration: number, skipping: boolean): void | Promise<void>;
-  /** After each animation frame has been interpolated at parameter `t`. */
+  /** After each real-time animation frame has been interpolated at parameter `t`. */
   on_play_frame(scene: Scene, t: number, duration: number): void;
   /** After a play finishes (or unwinds from cancellation). */
   after_play(scene: Scene, interrupted: boolean): void;
   /** Pace a static (frozen-frame) `Wait` on the video timeline clock. */
   play_static_wait(scene: Scene, duration: number): Promise<void>;
+  /** Bracket animation interpolation and updater ticks for one frame. */
+  on_interpolate_begin?(): void;
+  on_interpolate_end?(): void;
+}
+
+/**
+ * Optional video-mode runtime attached to a Scene by `VideoPlayer` (a single
+ * nullable slot on `Scene`; `null` in every other playback mode).
+ */
+export interface SceneVideoRuntime {
+  hooks: SceneVideoHooks;
+  /** No-argument `self.pause()` suspends here and resolves when resumed. */
+  on_speaker_pause?: () => Promise<void>;
+  /** Synchronous external KV lookup backing `get_kv`. */
+  get_kv?: (key: unknown, defaultValue: unknown) => unknown;
 }
 
 function isSceneOptionsBag(value: unknown): value is SceneConstructorOptions {
@@ -363,19 +378,10 @@ export class Scene {
    */
   message_sink: ((key: unknown, value: unknown) => void) | null = null;
   /**
-   * Video-mode hooks installed by `VideoPlayer` (null in every other mode).
-   * Lets the player drive timeline time and pausable frozen waits without
-   * changing manim's default execution model.
+   * Optional video-mode runtime installed by `VideoPlayer` (null in every other
+   * mode, so non-video Scene behavior and per-frame loops stay stock).
    */
-  video_hooks: SceneVideoHooks | null = null;
-  /**
-   * Installed by `VideoPlayer` so a no-argument `self.pause()` suspends until
-   * the external host resumes playback. Outside video mode it stays null and
-   * `pause()` keeps its manim meaning (a static wait of `DEFAULT_WAIT_TIME`).
-   */
-  video_pause_handler: (() => Promise<void>) | null = null;
-  /** Synchronous external KV store backing `get_kv` in video mode. */
-  kv_getter: ((key: unknown, defaultValue: unknown) => unknown) | null = null;
+  video: SceneVideoRuntime | null = null;
   skip_animation_preview = false;
   queue: Array<SceneInteractAction> = [];
   widgets: Array<Record<string, unknown>> = [];
@@ -1121,15 +1127,10 @@ export class Scene {
     );
     for (const t of this.time_progression) {
       this.update_to_time(t);
-      this.video_hooks?.on_play_frame(this, t, this.duration);
       if (!skip_rendering && !this.skip_animation_preview) {
         // NOTE: with no renderer attached yet (plain `new Scene()`), there
         // is nothing to render into, so the call is skipped.
         this.renderer?.render(this, t, this.moving_mobjects);
-      }
-      if (this.video_hooks && this.run_aborted()) {
-        this.time_progression.close();
-        break;
       }
       if (this.stop_condition !== null && this.stop_condition()) {
         this.time_progression.close();
@@ -1159,7 +1160,7 @@ export class Scene {
     try {
       for (const t of this.time_progression) {
         this.update_to_time(t);
-        this.video_hooks?.on_play_frame(this, t, this.duration);
+        this.video?.hooks.on_play_frame(this, t, this.duration);
         if (!skip_rendering && !this.skip_animation_preview) {
           this.renderer?.render(this, t, this.moving_mobjects);
         }
@@ -1380,6 +1381,20 @@ export class Scene {
   }
 
   update_to_time(t: number): void {
+    const rt = this.video;
+    if (rt === null) {
+      this.update_to_time_body(t);
+      return;
+    }
+    rt.hooks.on_interpolate_begin?.();
+    try {
+      this.update_to_time_body(t);
+    } finally {
+      rt.hooks.on_interpolate_end?.();
+    }
+  }
+
+  private update_to_time_body(t: number): void {
     const dt = t - this.last_t;
     this.last_t = t;
     for (const animation of this.animations) {
@@ -1393,13 +1408,14 @@ export class Scene {
   }
 
   pause(duration?: number | null): this | Promise<this> {
-    if (duration === undefined || duration === null) {
-      if (this.video_pause_handler !== null) {
-        return this.video_pause_handler().then(() => this);
+    if (duration === undefined) {
+      const handler = this.video?.on_speaker_pause;
+      if (handler !== undefined) {
+        return handler().then(() => this);
       }
       return this.wait(DEFAULT_WAIT_TIME, null, true);
     }
-    duration = Scene.validate_run_time(duration, this.pause as (...args: unknown[]) => unknown, "duration");
+    duration = Scene.validate_run_time(duration as number, this.pause as (...args: unknown[]) => unknown, "duration");
     return this.wait(duration, null, true);
   }
 
@@ -1408,18 +1424,8 @@ export class Scene {
    * pair used by video mode for cross-scene state). Returns `default_value`
    * when no host store is attached.
    */
-  /**
-   * Video mode: Python-side switch for whether paused user control edits are
-   * kept on resume (`self.preserve_pause_input = True` or class attribute
-   * `PRESERVE_PAUSE_INPUT = True`, or calling this method). Defaults to false
-   * (smoothly restore before playing again).
-   */
-  set_preserve_pause_input(value: unknown): void {
-    (this as unknown as { preserve_pause_input: boolean }).preserve_pause_input = Boolean(value);
-  }
-
   get_kv(key: unknown, default_value: unknown = null): unknown {
-    if (this.kv_getter !== null) return this.kv_getter(key, default_value);
+    if (this.video?.get_kv !== undefined) return this.video.get_kv(key, default_value);
     return default_value;
   }
 

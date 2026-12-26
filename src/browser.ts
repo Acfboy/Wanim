@@ -304,7 +304,6 @@ export interface BrowserVideoOptions extends BrowserRenderOptions {
   mode?: "video";
   /** Start playing right after timeline discovery (default true). */
   autoplay?: boolean;
-  settings?: VideoPlayerOptions["settings"];
   initialRecords?: VideoPlayerOptions["initial_records"];
   onVideoStateChange?: VideoPlayerOptions["on_state_change"];
   onTimeUpdate?: VideoPlayerOptions["on_time_update"];
@@ -333,7 +332,6 @@ async function render_video_to_canvas(
     theme: options.theme,
     autoplay: videoOpts.autoplay ?? true,
     host,
-    settings: videoOpts.settings,
     initial_records: videoOpts.initialRecords,
     on_state_change: videoOpts.onVideoStateChange,
     on_time_update: videoOpts.onTimeUpdate,

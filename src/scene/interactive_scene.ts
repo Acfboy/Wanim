@@ -85,36 +85,42 @@ type Phase = PresentationPhase;
  * `interpolate` refreshes the live mobject from those references).
  */
 function makeReactionTargetProxy(target: Mobject, refs: Mobject[]): Mobject {
-  const targets = [target, ...refs.filter((ref) => ref !== target)];
+  const others = refs.filter((ref) => ref !== target);
+  const isReadMethod = (name: string): boolean =>
+    name.startsWith("get_") ||
+    name.startsWith("is_") ||
+    name.startsWith("__") ||
+    name === "copy" ||
+    name === "toString" ||
+    name === "valueOf" ||
+    name === "constructor" ||
+    name === "family_members_with_points" ||
+    name === "get_family";
   const proxy = new Proxy(target, {
     get(obj, prop) {
       const value = Reflect.get(obj, prop, obj);
       if (typeof value !== "function") return value;
       const name = String(prop);
-      if (
-        name.startsWith("get_") ||
-        name.startsWith("is_") ||
-        name.startsWith("__") ||
-        name === "copy" ||
-        name === "toString" ||
-        name === "valueOf" ||
-        name === "constructor"
-      ) {
-        return (value as (...args: unknown[]) => unknown).bind(obj);
-      }
+      if (isReadMethod(name)) return (value as (...args: unknown[]) => unknown).bind(obj);
       return (...args: unknown[]) => {
-        let last: unknown = target;
-        for (const item of targets) {
-          const fn = (item as unknown as Record<string | symbol, unknown>)[prop];
-          if (typeof fn !== "function") continue;
-          try {
-            last = (fn as (...a: unknown[]) => unknown).apply(item, args);
-          } catch {
-            /* one reference copy must not block the others */
+        // Live mobject runs first WITHOUT try/catch so user errors always surface.
+        const result = (value as (...a: unknown[]) => unknown).apply(obj, args);
+        for (const ref of others) {
+          const fn = (ref as unknown as Record<string | symbol, unknown>)[prop];
+          if (typeof fn === "function") {
+            (fn as (...a: unknown[]) => unknown).apply(ref, args);
           }
         }
-        return last === target || targets.includes(last as Mobject) ? proxy : last;
+        return result === obj || others.includes(result as Mobject) ? proxy : result;
       };
+    },
+    set(obj, prop, value) {
+      const ok = Reflect.set(obj, prop, value, obj);
+      if (!ok) return false;
+      for (const ref of others) {
+        Reflect.set(ref, prop, value, ref);
+      }
+      return true;
     },
   });
   return proxy as Mobject;
@@ -934,13 +940,6 @@ export class InteractiveScene extends Scene {
     this.tick();
   }
 
-  private apply_reactions(): void {
-    for (const mobject of this.interactive_family()) {
-      for (const reaction of mobject.reactions) reaction(mobject);
-    }
-    for (const reaction of this.reactions) reaction(this);
-  }
-
   private interactive_family(): Mobject[] {
     const seen = new Set<Mobject>();
     const out: Mobject[] = [];
@@ -968,24 +967,21 @@ export class InteractiveScene extends Scene {
   }
 
   /**
-   * Run every reaction once.  When `target_map` maps a mobject to the reference
-   * mobjects of an active animation (e.g. `starting_mobject` and target
-   * submobjects), geometric writes made through the reaction's `m` argument
-   * are forwarded to those reference mobjects as well, so a user's paused
-   * slider adjustment keeps affecting the animation after playback resumes.
+   * Run every reaction once. When `target_map` maps an animated mobject to the
+   * reference mobjects of its active animation (from family-zipped rows), the
+   * callback's `m` argument forwards mutating method calls and field writes to
+   * both the live mobject and those references, so paused user adjustments keep
+   * affecting the animation after playback resumes. `m` is a temporary Proxy in
+   * that case: identity checks like `m is circle` are not preserved on it, and
+   * errors raised on the live mobject propagate normally.
    */
-  apply_reactions_with_targets(target_map: Map<Mobject, Mobject[]> | null = null): void {
+  apply_reactions(target_map: Map<Mobject, Mobject[]> | null = null): void {
     for (const mobject of this.interactive_family()) {
       const reactions = mobject.reactions as Array<(mobject: Mobject) => void>;
       if (reactions.length === 0) continue;
       const refs = target_map?.get(mobject);
-      for (const reaction of reactions) {
-        if (refs !== undefined && refs.length > 0) {
-          reaction(makeReactionTargetProxy(mobject, refs));
-        } else {
-          reaction(mobject);
-        }
-      }
+      const arg = refs !== undefined && refs.length > 0 ? makeReactionTargetProxy(mobject, refs) : mobject;
+      for (const reaction of reactions) reaction(arg);
     }
     for (const reaction of this.reactions) reaction(this);
   }

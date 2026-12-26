@@ -445,7 +445,7 @@ export class JSONCairoRenderer {
     // so the args are passed through intact (mirrors Python's
     // `renderer.play(scene, *args, **kwargs)`).
     scene.compile_animation_data(...(args as Array<never>));
-    const videoHooks = scene.video_hooks;
+    const videoHooks = scene.video?.hooks ?? null;
     const beforeResult = videoHooks?.before_play(scene, scene.duration, this.skip_animations);
 
     const runBody = (): void | Promise<void> => {

@@ -1,6 +1,8 @@
 import { describe, expect, test } from "vitest";
 import { VideoPlayer } from "../src/interactive/video.js";
 import { InteractiveScene } from "../src/scene/interactive_scene.js";
+import { Scene } from "../src/scene/scene.js";
+import { Mobject } from "../src/mobject/mobject.js";
 import { Slider, DraggablePoint } from "../src/interactive/controls.js";
 import { Circle } from "../src/mobject/geometry/arc.js";
 import { Square } from "../src/mobject/geometry/polygram.js";
@@ -243,10 +245,10 @@ describe("VideoPlayer", () => {
     expect(records.length).toBeGreaterThan(0);
     expect(records[records.length - 1]!.value).toBeCloseTo(7.5, 5);
 
-    // Seek past recorded time to play 1 start -> recorded slider edit restored.
+    // Seek past recorded time to 1.05s (inside play 1) -> lands there and restores recorded edit.
     await player.seek(1.05, { autoplay: false });
     expect(player.state).toBe("paused");
-    expect(player.currentTime).toBeCloseTo(1, 4);
+    expect(Math.abs(player.currentTime - 1.05)).toBeLessThanOrEqual(0.5 / 30 + 1e-3);
     const scene2 = (player as unknown as { scene: KeepEdits }).scene;
     expect(scene2.slider.get_value()).toBeCloseTo(7.5, 4);
     expect(player.controls_enabled).toBe(true);
@@ -280,10 +282,10 @@ describe("VideoPlayer", () => {
     await loop.pumpUntil(() => player.state === "ended", 200);
     expect(player.currentTime).toBeCloseTo(2, 1);
 
-    // Seek past the pause point lands at the play containing that timestamp.
+    // Seek past the pause point lands at the requested position (~1.4s) without stopping on the pause.
     await player.seek(1.4, { autoplay: false });
     expect(player.state).toBe("paused");
-    expect(player.currentTime).toBeCloseTo(1, 4);
+    expect(Math.abs(player.currentTime - 1.4)).toBeLessThanOrEqual(0.5 / 30 + 1e-3);
     player.play();
     await loop.pumpUntil(() => player.state === "ended", 200);
     player.destroy();
@@ -376,7 +378,251 @@ describe("VideoPlayer", () => {
     await loop.pump(30);
     await new Promise((r) => setTimeout(r, 20));
     expect(player.state).toBe("paused");
-    expect(player.currentTime).toBeCloseTo(1, 3);
+    expect(Math.abs(player.currentTime - 1.4)).toBeLessThanOrEqual(0.5 / 30 + 1e-3);
     player.destroy();
+  });
+
+  test("seek lands at arbitrary mid-play and mid-wait positions (frame-accurate) and resumes", async () => {
+    const loop = createManualFrameLoop();
+    class MidSeekDemo extends InteractiveScene {
+      override blueprint(): void {}
+      override async construct(): Promise<void> {
+        await this.play(new Create(new Circle(), { run_time: 2 }));
+        await this.wait(1);
+        await this.play(new Create(new Square(), { run_time: 1 }));
+      }
+    }
+    const player = new VideoPlayer(MidSeekDemo, makeCanvas(), { ...loop.opts, autoplay: false });
+    await player.ready;
+
+    // Mid-play at 0.75s of a 2s Create -> partial circle, timeline paused at ~0.75s.
+    await player.seek(0.75, { autoplay: false });
+    expect(player.state).toBe("paused");
+    expect(Math.abs(player.currentTime - 0.75)).toBeLessThanOrEqual(0.5 / 30 + 1e-3);
+    const scene = (player as unknown as { scene: MidSeekDemo }).scene;
+    const curves = scene.mobjects.find((m) => m.constructor.name === "Circle")!.get_num_curves();
+    expect(curves).toBeGreaterThan(0);
+    expect(curves).toBeLessThan(new Circle().get_num_curves() - 2);
+
+    // Resume from mid-play -> advances beyond 0.75 and reaches end cleanly.
+    player.play();
+    await loop.pumpUntil(() => player.state === "ended", 400);
+    expect(player.currentTime).toBeGreaterThan(3.9);
+
+    // Mid static wait (2..3s range): seek to 2.4 -> stays paused inside wait.
+    await player.seek(2.4, { autoplay: false });
+    expect(player.state).toBe("paused");
+    expect(Math.abs(player.currentTime - 2.4)).toBeLessThan(0.05);
+    await loop.pump(20);
+    expect(Math.abs(player.currentTime - 2.4)).toBeLessThan(0.05);
+    player.destroy();
+  });
+
+  test("fps defaults to config.frame_rate under -qh (60fps timeline runs at 1x wall speed)", async () => {
+    const loop = createManualFrameLoop(60);
+    class FastQuality extends InteractiveScene {
+      override blueprint(): void {}
+      override async construct(): Promise<void> {
+        await this.play(new Create(new Circle()), { run_time: 2 });
+      }
+    }
+    const player = new VideoPlayer(FastQuality, makeCanvas(), {
+      ...loop.opts,
+      quality: "-qh",
+      autoplay: true,
+    });
+    await player.ready;
+    // Pump 60 wall frames of 16.67ms (~1.0s wall time) -> timeline should be ~1.0s, not ~2.0s.
+    await loop.pump(60, 1000 / 60);
+    expect(player.currentTime).toBeGreaterThan(0.85);
+    expect(player.currentTime).toBeLessThan(1.15);
+    player.destroy();
+  });
+
+  test("0.4s pause restore tween uses wall clock even on 60Hz rAF ticks", async () => {
+    const loop = createManualFrameLoop(60);
+    class SlowTweenCheck extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 10], init_value: 1 });
+      override blueprint(): void {
+        this.add(this.slider);
+      }
+      override async construct(): Promise<void> {
+        await this.wait(2);
+      }
+    }
+    const player = new VideoPlayer(SlowTweenCheck, makeCanvas(), { ...loop.opts, fps: 30, autoplay: true });
+    await player.ready;
+    await loop.pump(2, 1000 / 60);
+    player.pause();
+    const scene = (player as unknown as { scene: SlowTweenCheck }).scene;
+    userSet(scene.slider as never, 7);
+    await loop.pump(2, 1000 / 60);
+
+    player.play();
+    await loop.pumpUntil(() => player.state === "transition", 10);
+    let ticks = 0;
+    while (player.state === "transition" && ticks < 200) {
+      await loop.pump(1, 1000 / 60);
+      ticks += 1;
+    }
+    // 0.4s at 16.67ms per rAF tick should take ~24 ticks (not 12!).
+    expect(ticks).toBeGreaterThanOrEqual(20);
+    expect(ticks).toBeLessThanOrEqual(28);
+    player.destroy();
+  });
+
+  test("dry-run never calls on_scene_ready and seek rebuilds detach pointer listeners cleanly", async () => {
+    const loop = createManualFrameLoop();
+    let activeHandlers = 0;
+    class CountingHost extends NullInteractiveHost {
+      override readonly live = true;
+      override onPointer(handlers: unknown): () => void {
+        void handlers;
+        activeHandlers += 1;
+        return () => { activeHandlers -= 1; };
+      }
+      override nextFrame(): Promise<void> { return new Promise(() => {}); }
+    }
+    const host = new CountingHost();
+    let readyCount = 0;
+    class ListenerDemo extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 1], init_value: 0.5 });
+      override blueprint(): void { this.add(this.slider); }
+      override async construct(): Promise<void> { await this.play(new Create(new Circle()), { run_time: 1 }); }
+    }
+    const player = new VideoPlayer(ListenerDemo, makeCanvas(), {
+      ...loop.opts,
+      host: host as never,
+      autoplay: false,
+      on_scene_ready: () => { readyCount += 1; },
+    });
+    await player.ready;
+    expect(activeHandlers).toBe(1); // dry-run attached zero host listeners
+    expect(readyCount).toBe(1);     // only the live/seek scene triggered on_scene_ready
+    for (let i = 0; i < 8; i += 1) {
+      await player.seek(i * 0.1, { autoplay: false });
+    }
+    expect(activeHandlers).toBe(1); // no leaked listeners from previous scenes
+    player.destroy();
+    expect(activeHandlers).toBe(0);
+  });
+
+  test("pauseId matches timeline.pauses ordinal after seeking past an earlier self.pause()", async () => {
+    const loop = createManualFrameLoop();
+    class TwoPauses extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 1], init_value: 0.2 });
+      override blueprint(): void { this.add(this.slider); }
+      override async construct(): Promise<void> {
+        await this.wait(1);
+        await this.pause(); // pauseId 1 at t=1
+        await this.wait(1);
+        await this.pause(); // pauseId 2 at t=2
+        await this.wait(0.5);
+      }
+    }
+    const player = new VideoPlayer(TwoPauses, makeCanvas(), { ...loop.opts, autoplay: false });
+    const tl = await player.ready;
+    expect(tl.pauses.map((p) => p.pauseId)).toEqual([1, 2]);
+    // Seek to 1.5 (past pause 1) then play -> must hit pause 2 with pauseId = 2.
+    await player.seek(1.5, { autoplay: false });
+    player.play();
+    await loop.pumpUntil(() => player.state === "speaker-pause", 100);
+    const scene = (player as unknown as { scene: TwoPauses }).scene;
+    userSet(scene.slider as never, 0.8);
+    const records = player.get_user_input_records();
+    expect(records[records.length - 1]!.pauseId).toBe(2);
+    player.destroy();
+  });
+
+  test("Proxy set trap forwards field writes and live reaction errors propagate via apply_reactions(map)", async () => {
+    const loop = createManualFrameLoop();
+    let throwInReaction = false;
+    class ProxyTest extends InteractiveScene {
+      override blueprint(): void {}
+      override async construct(): Promise<void> {
+        await this.wait(1);
+      }
+    }
+    const player = new VideoPlayer(ProxyTest, makeCanvas(), { ...loop.opts, autoplay: true });
+    await player.ready;
+    const scene = (player as unknown as { scene: InteractiveScene }).scene;
+    const circle = new Circle({ radius: 1 });
+    scene.add(circle);
+    circle.add_reaction((m) => {
+      (m as unknown as Record<string, unknown>)["customTag"] = 42;
+      if (throwInReaction) throw new Error("reaction boom");
+    });
+    const anim = new Create(circle, { run_time: 2 });
+    anim.begin();
+    const map = new Map<Mobject, Mobject[]>();
+    for (const pair of anim.get_all_families_zipped()) map.set(pair[0]!, pair.slice(1));
+    scene.apply_reactions(map);
+    expect((anim.starting_mobject as unknown as Record<string, unknown>)["customTag"]).toBe(42);
+    expect((circle as unknown as Record<string, unknown>)["customTag"]).toBe(42);
+    throwInReaction = true;
+    expect(() => scene.apply_reactions(map)).toThrow("reaction boom");
+    player.destroy();
+  });
+
+  test("seek cancellation does not enter user try/catch around self.play or self.pause", async () => {
+    const loop = createManualFrameLoop();
+    const instances: Array<{ caught: boolean }> = [];
+    class TryCatchScene extends InteractiveScene {
+      caught = false;
+      constructor(...args: unknown[]) {
+        super(...(args as []));
+        instances.push(this);
+      }
+      override blueprint(): void {}
+      override async construct(): Promise<void> {
+        try {
+          await this.play(new Create(new Circle()), { run_time: 1 });
+          await this.pause();
+          await this.play(new Create(new Square()), { run_time: 1 });
+        } catch {
+          this.caught = true;
+        }
+      }
+    }
+    const player = new VideoPlayer(TryCatchScene, makeCanvas(), { ...loop.opts, autoplay: true });
+    await player.ready;
+    await loop.pump(5);
+    await player.seek(1.4, { autoplay: false });
+    await player.seek(0.2, { autoplay: false });
+    await loop.pump(5);
+    expect(instances.some((i) => i.caught)).toBe(false);
+    expect(player.state).toBe("paused");
+    player.destroy();
+  });
+
+  test("static probeTimeline returns identical timeline and initial_timeline skips dry-run", async () => {
+    const loop = createManualFrameLoop();
+    let constructRuns = 0;
+    class ProbeCached extends InteractiveScene {
+      override blueprint(): void {}
+      override async construct(): Promise<void> {
+        constructRuns += 1;
+        await this.play(new Create(new Circle()), { run_time: 1.5 });
+      }
+    }
+    const probed = await VideoPlayer.probeTimeline(ProbeCached, { canvas: makeCanvas() });
+    expect(probed.duration).toBeCloseTo(1.5, 3);
+    constructRuns = 0;
+    const player = new VideoPlayer(ProbeCached, makeCanvas(), {
+      ...loop.opts,
+      autoplay: false,
+      initial_timeline: probed,
+    });
+    await player.ready;
+    expect(player.timeline).toBe(probed);
+    expect(constructRuns).toBe(1); // only seek's construct, no second dry-run construct
+    player.destroy();
+  });
+
+  test("outside video mode self.pause(null) still throws ValueError", () => {
+    const s = new Scene();
+    expect(() => s.pause(null)).toThrow();
+    s.video = null;
+    expect(() => s.pause(null)).toThrow();
   });
 });
