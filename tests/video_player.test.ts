@@ -110,11 +110,15 @@ function createManualFrameLoop(fps = 30) {
   return { opts, pump, pumpUntil, pendingCount, now: () => nowMs, errors };
 }
 
-/** Simulate a user control change (set_value + on_input notification). */
-function userSet(control: { set_value(v: never): unknown; get_value(): unknown; notify_input?(p: unknown, n: unknown): void }, value: unknown): void {
-  const prev = control.get_value();
-  control.set_value(value as never);
-  control.notify_input?.(prev, control.get_value());
+/** Simulate a real user Slider gesture through on_press (fires on_input). */
+function userSet(control: { on_press(p: number[], ctx: unknown): unknown; value_range?: number[]; path?: { get_start(): unknown; get_end(): unknown } }, value: number): void {
+  const path = control.path!;
+  const start = Array.from(path.get_start() as ArrayLike<number>);
+  const end = Array.from(path.get_end() as ArrayLike<number>);
+  const [lo, hi] = control.value_range!;
+  const t = Math.max(0, Math.min(1, (value - lo) / (hi - lo)));
+  const pt = [start[0]! + (end[0]! - start[0]!) * t, start[1]! + (end[1]! - start[1]!) * t, 0];
+  control.on_press(pt, {});
 }
 
 describe("VideoPlayer", () => {
@@ -224,12 +228,12 @@ describe("VideoPlayer", () => {
     const player = new VideoPlayer(KeepEdits, makeCanvas(), {
       ...loop.opts,
       autoplay: false,
-      settings: { preserve_pause_input: true },
       get_kv: (key, def) => (key === "answer" ? externalKv : def),
       on_message: (m) => messages.push({ key: m.key, timelineTime: m.timelineTime }),
     });
     await player.ready;
-    const scene = (player as unknown as { scene: KeepEdits }).scene;
+    const scene = (player as unknown as { scene: KeepEdits; preserve_pause_input?: boolean }).scene;
+    (scene as unknown as { preserve_pause_input?: boolean }).preserve_pause_input = true;
     expect(scene.readBack).toBe(null);
     expect(messages.length).toBe(0); // post_message sits after play 1, not reached yet; dry-run suppressed
     userSet(scene.slider as never, 7.5);
@@ -309,41 +313,70 @@ describe("VideoPlayer", () => {
     player.destroy();
   });
 
-  test("running code set_value restores large user deviations but ignores small ones", async () => {
+  test("running code set_value restores deviation first and applies set_value after restore", async () => {
     const loop = createManualFrameLoop();
-    let codeSetTrigger: (() => void) | null = null;
+    let codeSetS2: ((v: number) => void) | null = null;
     class RunningEdit extends InteractiveScene {
       s1 = new Slider({ start: [-3, -2, 0], end: [0, -2, 0], value_range: [0, 10], init_value: 1 });
       s2 = new Slider({ start: [1, -2, 0], end: [4, -2, 0], value_range: [0, 10], init_value: 2 });
       override blueprint(): void {
         this.add(this.s1, this.s2);
-        codeSetTrigger = () => (this.s2.set_value(6) as unknown as Promise<unknown>);
+        codeSetS2 = (v: number) => { this.s2.set_value(v); };
       }
-      override construct(): Promise<unknown> | unknown {
-        return this.wait(3);
+      override async construct(): Promise<void> {
+        await this.wait(3);
       }
     }
     const player = new VideoPlayer(RunningEdit, makeCanvas(), { ...loop.opts, autoplay: true });
     await player.ready;
     const scene = (player as unknown as { scene: RunningEdit }).scene;
-    codeSetTrigger!();
-    await loop.pump(2);
 
-    // Small deviation (0.4 / 10 = 0.04 < 0.1) -> code set_value does not restore.
+    // Small deviation (0.4 / 10 = 0.04 < 0.1) -> code set_value applies immediately.
     userSet(scene.s1 as never, 1.4);
-    codeSetTrigger!();
-    await loop.pump(2);
+    codeSetS2!(8);
+    await loop.pump(1);
     expect(player.state).toBe("playing");
     expect(scene.s1.get_value()).toBeCloseTo(1.4, 3);
+    expect(scene.s2.get_value()).toBe(8);
 
-    // Large deviation (9 - 1) / 10 = 0.8 -> restore tween brings s1 back to expected (1.4 now code? no, user edit).
-    // Note expected for s1 is still initial 1 since user wrote 1.4 without code set_value.
+    // Large deviation (9 - 1) / 10 = 0.8 -> set_value is deferred until AFTER restore.
     userSet(scene.s1 as never, 9);
-    codeSetTrigger!();
+    codeSetS2!(4);
+    // set_value(4) must NOT have run yet; restore runs toward pre-set expected (s1=1, s2=8).
+    expect(scene.s2.get_value()).toBe(8);
     await loop.pumpUntil(() => player.state === "transition", 10);
-    await loop.pumpUntil(() => player.state === "playing", 100);
-    expect(scene.s1.get_value()).toBeCloseTo(1, 2);
-    expect(scene.s2.get_value()).toBeCloseTo(6, 5);
+    await loop.pumpUntil(() => player.state === "playing" && scene.s2.get_value() === 4, 100);
+    expect(scene.s1.get_value()).toBeCloseTo(1, 2); // pulled back to pre-set expected
+    expect(scene.s2.get_value()).toBe(4);            // then code set_value applied
+    player.destroy();
+  });
+
+  test("seek aborts a scene containing self.pause() without stale constructs hijacking state", async () => {
+    const loop = createManualFrameLoop();
+    class StalePauseDemo extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 1], init_value: 0.5 });
+      override blueprint(): void {
+        this.add(this.slider);
+      }
+      override async construct(): Promise<void> {
+        await this.play(new Create(new Circle()), { run_time: 1 });
+        await this.pause();
+        await this.play(new Create(new Square()), { run_time: 1 });
+      }
+    }
+    const player = new VideoPlayer(StalePauseDemo, makeCanvas(), { ...loop.opts, autoplay: false });
+    await player.ready;
+    expect(player.state).toBe("paused");
+    // Repeatedly seek back and forth across a scene containing self.pause().
+    // Each seek cancels a construct that may still unwind to self.pause().
+    await player.seek(1.4, { autoplay: false });
+    await player.seek(0, { autoplay: false });
+    await player.seek(1.4, { autoplay: false });
+    await player.pause();
+    await loop.pump(30);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(player.state).toBe("paused");
+    expect(player.currentTime).toBeCloseTo(1, 3);
     player.destroy();
   });
 });

@@ -168,6 +168,10 @@ class SpeakerPauseCancelledError extends Error {
   }
 }
 
+const PAUSE_RESTORE_DURATION = 0.4;
+const RUNNING_DEVIATION_THRESHOLD = 0.1;
+const RUNNING_RESTORE_DURATION = 0.4;
+
 function default_now(): number {
   return typeof performance !== "undefined" && typeof performance.now === "function"
     ? performance.now()
@@ -389,9 +393,6 @@ export class VideoPlayer implements VideoController {
   private nextPlayStartTime = 0;
   private playCounterForRun = 0;
   private seekTargetIndex = 0;
-  private pendingSeekAutoplay = false;
-  private seekReachedResolve: (() => void) | null = null;
-  private seekReachedReject: ((err: unknown) => void) | null = null;
   private userEditedSincePause = false;
   private baselineBeforePause: unknown[] = [];
 
@@ -402,7 +403,8 @@ export class VideoPlayer implements VideoController {
   private isProgrammaticWrite = false;
   private userInputGeneration = 0;
   private reactionFrameQueued = false;
-  private deviationRestoreActive = false;
+  private inUserGestureCall = false;
+  private pendingValueOps: Promise<void> = Promise.resolve();
   private _timelineTime = 0;
 
   constructor(sceneClass: SceneConstructor, canvas: HTMLCanvasElement, options: VideoPlayerOptions = {}) {
@@ -413,10 +415,10 @@ export class VideoPlayer implements VideoController {
     this.wait_for_frame = options.frameSchedulerOptions?.wait_for_frame ?? default_wait_for_frame;
     this.fps = options.fps ?? options.frameSchedulerOptions?.fps ?? 30;
     this.settings = {
-      preserve_pause_input: options.settings?.preserve_pause_input ?? false,
-      pause_restore_duration: options.settings?.pause_restore_duration ?? 0.45,
-      running_deviation_threshold: options.settings?.running_deviation_threshold ?? 0.1,
-      running_restore_duration: Math.min(0.5, Math.max(0, options.settings?.running_restore_duration ?? 0.5)),
+      preserve_pause_input: false,
+      pause_restore_duration: PAUSE_RESTORE_DURATION,
+      running_deviation_threshold: RUNNING_DEVIATION_THRESHOLD,
+      running_restore_duration: RUNNING_RESTORE_DURATION,
     };
     this.userInputRecords = (options.initial_records ?? []).map((r) => ({
       ...r,
@@ -482,7 +484,6 @@ export class VideoPlayer implements VideoController {
 
     this.seeking = true;
     this.seekSwitchedToLive = false;
-    this.pendingSeekAutoplay = autoplay;
     this.seekTargetIndex = targetPlayIndex;
     this.recordCursor = 0;
     this.currentPhaseKind = "construct";
@@ -491,7 +492,20 @@ export class VideoPlayer implements VideoController {
     this._timelineTime = 0;
     this.set_state("seeking");
 
-    const { scene, renderer } = this.create_scene_instance(true);
+    // Per-seek closure: never stored on `this`, so a superseded run unwinding
+    // later can only resolve its OWN promise and never touches the new seek.
+    let settledReached = false;
+    let settleReached!: () => void;
+    const seekReached = new Promise<void>((resolve) => {
+      settleReached = () => {
+        if (settledReached) return;
+        settledReached = true;
+        resolve();
+      };
+    });
+    const onTargetReached = (): void => settleReached();
+
+    const { scene, renderer } = this.create_scene_instance(true, onTargetReached, autoplay);
     this.scene = scene;
     this.renderer = renderer;
     renderer.set_skip_animations(true);
@@ -499,15 +513,6 @@ export class VideoPlayer implements VideoController {
     scene.set_run_scheduler(null);
     this.nextPlayStartTime = 0;
     this.playCounterForRun = 0;
-
-    const seekReached = new Promise<void>((resolve, reject) => {
-      this.seekReachedResolve = resolve;
-      this.seekReachedReject = reject;
-    });
-    const clearReached = (): void => {
-      this.seekReachedResolve = null;
-      this.seekReachedReject = null;
-    };
 
     const runPhases = (async () => {
       try {
@@ -542,9 +547,8 @@ export class VideoPlayer implements VideoController {
         this.seeking = false;
         this.set_state("error");
         this.opts.on_error?.(error);
-        this.seekReachedReject?.(error);
       } finally {
-        clearReached();
+        settleReached();
       }
     })();
     void runPhases;
@@ -552,23 +556,14 @@ export class VideoPlayer implements VideoController {
   }
 
   set_settings(input: VideoSettingsInput): void {
-    this.settings = {
-      preserve_pause_input: input.preserve_pause_input ?? this.settings.preserve_pause_input,
-      pause_restore_duration: input.pause_restore_duration ?? this.settings.pause_restore_duration,
-      running_deviation_threshold:
-        input.running_deviation_threshold ?? this.settings.running_deviation_threshold,
-      running_restore_duration: Math.min(
-        0.5,
-        Math.max(
-          0,
-          input.running_restore_duration ?? this.settings.running_restore_duration,
-        ),
-      ),
-    };
+    void input;
+    // Hardcoded by video-mode design (restore 0.4s, deviation threshold 0.1);
+    // preserve_pause_input is controlled from Python user code. Kept as a
+    // compatibility no-op on the controller surface.
   }
 
   get_settings(): VideoSettings {
-    return { ...this.settings };
+    return { ...this.settings, preserve_pause_input: this.preservePauseInputFromCode() };
   }
 
   get_user_input_records(): UserInputRecord[] {
@@ -654,7 +649,7 @@ export class VideoPlayer implements VideoController {
     return this.interactiveHost;
   }
 
-  private create_scene_instance(forFastForward: boolean): { scene: Scene; renderer: CanvasSceneRenderer } {
+  private create_scene_instance(forFastForward: boolean, onTargetReached?: () => void, autoplayAtTarget = false): { scene: Scene; renderer: CanvasSceneRenderer } {
     apply_quality(this.opts.quality ?? "-qm");
     const sceneClass = this.sceneClass;
     const cameraClass = default_camera_class(sceneClass);
@@ -699,6 +694,7 @@ export class VideoPlayer implements VideoController {
     }
     scene.message_sink = (key, value) => {
       if (this.dryRunning || scene.run_aborted()) return;
+      if (!this.seeking && this.scene !== scene) return;
       this.opts.on_message?.({
         key,
         value,
@@ -714,7 +710,7 @@ export class VideoPlayer implements VideoController {
       });
     };
     scene.video_pause_handler = () => this.handle_video_pause(scene);
-    scene.video_hooks = this.create_video_hooks(scene, renderer);
+    scene.video_hooks = this.create_video_hooks(scene, renderer, onTargetReached, autoplayAtTarget);
     this.opts.on_scene_ready?.(scene);
     return { scene, renderer };
   }
@@ -757,10 +753,6 @@ export class VideoPlayer implements VideoController {
     this.scheduler = null;
     this.seeking = false;
     this.seekSwitchedToLive = false;
-    this.pendingSeekAutoplay = false;
-    this.seekReachedResolve?.();
-    this.seekReachedResolve = null;
-    this.seekReachedReject = null;
     this.wrappedControls = new WeakSet<object>();
     this.expectedValues = [];
     this.reactionFrameQueued = false;
@@ -843,9 +835,13 @@ export class VideoPlayer implements VideoController {
 
   // --- live / seek video hooks ---------------------------------------------
 
-  private create_video_hooks(scene: Scene, renderer: CanvasSceneRenderer): SceneVideoHooks {
+  private create_video_hooks(scene: Scene, renderer: CanvasSceneRenderer, onTargetReached?: () => void, autoplayAtTarget = false): SceneVideoHooks {
     return {
       before_play: async (s, duration, skipping) => {
+        if (this.scene !== s || s.run_aborted()) throw new SeekSupersededError();
+        // A deferred code `set_value` doing a pre-set restore must finish its
+        // restore + set_value before the next play in user code starts.
+        if (this.pendingValueOps) await this.pendingValueOps;
         if (this.scene !== s || s.run_aborted()) throw new SeekSupersededError();
         const playIdx = this.playCounterForRun;
         this.playCounterForRun += 1;
@@ -879,11 +875,10 @@ export class VideoPlayer implements VideoController {
             this.userEditedSincePause = false;
             this.run_reaction_pass(s);
             this.render_frame(s, renderer);
-            const autoplayNow = this.pendingSeekAutoplay;
-            this.pendingSeekAutoplay = false;
+            const autoplayNow = autoplayAtTarget;
             this.scheduler.set_paused(!autoplayNow);
             this.set_state(autoplayNow ? "playing" : "paused");
-            this.seekReachedResolve?.();
+            onTargetReached?.();
           } else {
             throw new SeekSupersededError();
           }
@@ -949,7 +944,7 @@ export class VideoPlayer implements VideoController {
     if (this.state !== "paused" && this.state !== "speaker-pause") return;
 
     const needsRestore =
-      this.settings.preserve_pause_input === false &&
+      !this.preservePauseInputFromCode() &&
       (this.userEditedSincePause || this.is_deviated_from_expected());
     if (needsRestore) {
       this.transitioning = true;
@@ -958,7 +953,7 @@ export class VideoPlayer implements VideoController {
       this.set_state("transition");
       const from = this.snapshot_controls();
       const to = [...this.baselineBeforePause];
-      await this.run_value_tween(from, to, this.settings.pause_restore_duration);
+      await this.run_value_tween(from, to, PAUSE_RESTORE_DURATION);
       this.transitioning = false;
       if (this.destroyed) return;
       this.skip_records_up_to(this.timelineTime);
@@ -977,9 +972,14 @@ export class VideoPlayer implements VideoController {
   }
 
   private async handle_video_pause(scene: Scene): Promise<void> {
+    // Ignore stale constructs unwinding from a cancelled seek/abort: once a
+    // scheduler is cancelled `play` returns early and `construct` rushes on,
+    // potentially hitting a `self.pause()` from the OLD scene after the NEW
+    // seek has already finished. Only the live current scene may pause us.
+    if (this.scene !== scene || scene.run_aborted()) return;
+    if (this.seeking || this.dryRunning || this.destroyed) return;
     this.pauseCounter += 1;
     const pauseId = this.pauseCounter;
-    if (this.seeking || this.dryRunning || this.destroyed) return;
     this.activePauseId = pauseId;
     this.scheduler?.set_paused(true);
     this.baselineBeforePause = this.snapshot_controls();
@@ -1000,27 +1000,14 @@ export class VideoPlayer implements VideoController {
     return scene.get_interactive_controls() as unknown as InteractiveControlLike[];
   }
 
-  private ensure_controls_wired(scene: Scene): void {
-    const controls = this.control_list(scene);
-    controls.forEach((control, index) => {
-      if (this.wrappedControls.has(control as object)) return;
-      this.wrappedControls.add(control as object);
-      control.on_input?.((...args: unknown[]) => {
-        const prev = args.length >= 3 ? args[1] : undefined;
-        const next = args.length >= 3 ? args[2] : control.get_value();
-        if (!this.isProgrammaticWrite) this.userInputGeneration += 1;
-        this.handle_user_input(control, index, prev, next);
-      });
-      const originalSetValue = control.set_value.bind(control);
-      control.set_value = (value: unknown): unknown => {
-        const genAtCall = this.userInputGeneration;
-        const res = originalSetValue(value);
-        if (!this.isProgrammaticWrite && !this.dryRunning && !this.seeking) {
-          queueMicrotask(() => this.handle_code_set_value(control, index, genAtCall));
-        }
-        return res;
-      };
-    });
+  private preservePauseInputFromCode(): boolean {
+    const s = this.scene as unknown as {
+      preserve_pause_input?: unknown;
+      PRESERVE_PAUSE_INPUT?: unknown;
+    } | null;
+    if (typeof s?.preserve_pause_input === "boolean") return s.preserve_pause_input;
+    if (typeof s?.PRESERVE_PAUSE_INPUT === "boolean") return s.PRESERVE_PAUSE_INPUT;
+    return false;
   }
 
   private snapshot_controls(): unknown[] {
@@ -1084,52 +1071,123 @@ export class VideoPlayer implements VideoController {
     this.schedule_reaction_frame();
   }
 
-  private handle_code_set_value(control: unknown, indexHint: number, genAtCall: number): void {
-    if (this.destroyed || this.dryRunning || this.seeking || this.transitioning) return;
-    // A user gesture calls set_value() and then emits on_input synchronously in
-    // the same handler; only set_value() calls with no on_input are code writes.
-    if (genAtCall !== this.userInputGeneration) return;
+  private sync_expected_one(control: InteractiveControlLike, indexHint: number): void {
     const controls = this.control_list();
-    const idx = controls.indexOf(control as never);
+    const idx = controls.indexOf(control);
     const controlIndex = idx >= 0 ? idx : indexHint;
     if (controlIndex < 0 || controlIndex >= controls.length) return;
     try {
       this.expectedValues[controlIndex] = clone_value(controls[controlIndex]!.get_value());
     } catch {
-      return;
-    }
-    if (
-      this.state === "playing" &&
-      !this.deviationRestoreActive &&
-      this.max_deviation() > this.settings.running_deviation_threshold
-    ) {
-      void this.run_deviation_restore();
+      /* ignore */
     }
   }
 
-  private async run_deviation_restore(): Promise<void> {
-    if (this.deviationRestoreActive || !this.scene) return;
-    this.deviationRestoreActive = true;
-    this.transitioning = true;
-    const prevState = this.state;
-    this.scheduler?.set_paused(true);
-    const interactive = is_interactive_scene(this.scene) ? (this.scene as InteractiveScene) : null;
-    interactive?.end_control_interaction();
-    this.set_state("transition");
-    try {
-      const from = this.snapshot_controls();
-      await this.run_value_tween(from, this.expectedValues, this.settings.running_restore_duration);
-    } finally {
-      this.transitioning = false;
-      this.deviationRestoreActive = false;
-      if (!this.destroyed) {
-        if (prevState === "playing") {
-          this.set_state("playing");
-          this.scheduler?.set_paused(false);
-        } else {
-          this.set_state(prevState);
-        }
+  private ensure_controls_wired(scene: Scene): void {
+    const controls = this.control_list(scene);
+    controls.forEach((control, index) => {
+      if (this.wrappedControls.has(control as object)) return;
+      this.wrappedControls.add(control as object);
+      const raw = control as unknown as Record<string, unknown>;
+      for (const methodName of ["on_press", "on_drag", "on_release"]) {
+        const orig = raw[methodName];
+        if (typeof orig !== "function") continue;
+        raw[methodName] = (...args: unknown[]) => {
+          const prev = this.inUserGestureCall;
+          this.inUserGestureCall = true;
+          try {
+            return (orig as (...a: unknown[]) => unknown).apply(control, args);
+          } finally {
+            this.inUserGestureCall = prev;
+          }
+        };
       }
+
+      control.on_input?.((...args: unknown[]) => {
+        const prev = args.length >= 3 ? args[1] : undefined;
+        const next = args.length >= 3 ? args[2] : control.get_value();
+        if (!this.isProgrammaticWrite) this.userInputGeneration += 1;
+        this.handle_user_input(control, index, prev, next);
+      });
+
+      const originalSetValue = control.set_value.bind(control);
+      const player = this;
+      control.set_value = function (value: unknown): unknown {
+        // Programmatic tweens/restores, gestures on controls, dry-run and seek
+        // apply synchronously and never trigger the code-deviation restore.
+        if (player.isProgrammaticWrite || player.dryRunning || player.seeking || player.inUserGestureCall || player.destroyed) {
+          return originalSetValue(value);
+        }
+        if (player.state !== "playing" || player.transitioning) {
+          const res = originalSetValue(value);
+          player.sync_expected_one(control, index);
+          return res;
+        }
+        // Code-initiated set_value during playback: compare CURRENT values to
+        // expected BEFORE applying set_value; if deviation is large, restore
+        // first, then apply set_value.
+        if (player.max_deviation() <= RUNNING_DEVIATION_THRESHOLD) {
+          const res = originalSetValue(value);
+          player.sync_expected_one(control, index);
+          return res;
+        }
+        const prevOps = player.pendingValueOps;
+        const runScene = player.scene;
+        const op = prevOps.then(() => player.run_restore_then_set_value(control, index, value, originalSetValue, runScene));
+        player.pendingValueOps = op.catch(() => undefined);
+        return control;
+      };
+    });
+  }
+
+  private async run_restore_then_set_value(
+    control: InteractiveControlLike,
+    index: number,
+    value: unknown,
+    originalSetValue: (v: unknown) => unknown,
+    runScene: Scene | null,
+  ): Promise<void> {
+    if (this.destroyed || runScene === null || this.scene !== runScene) return;
+    const token = this.runToken;
+    const shouldRestore = this.max_deviation() > RUNNING_DEVIATION_THRESHOLD;
+    if (shouldRestore) {
+      const wasInPlay = this.state === "playing" || this.state === "transition";
+      this.transitioning = true;
+      this.scheduler?.set_paused(true);
+      if (is_interactive_scene(runScene)) runScene.end_control_interaction();
+      this.set_state("transition");
+      try {
+        const from = this.snapshot_controls();
+        await this.run_value_tween(from, [...this.expectedValues], RUNNING_RESTORE_DURATION);
+      } finally {
+        this.transitioning = false;
+      }
+      // Superseded by a seek/rebuild while tweening: do not touch new scene.
+      if (this.destroyed || token !== this.runToken || this.scene !== runScene) return;
+      this.isProgrammaticWrite = true;
+      try {
+        originalSetValue(value);
+      } finally {
+        this.isProgrammaticWrite = false;
+      }
+      this.sync_expected_one(control, index);
+      this.run_reaction_pass(runScene);
+      if (this.renderer) this.render_frame(runScene, this.renderer);
+      if (wasInPlay && this.state === "transition") {
+        this.set_state("playing");
+        this.scheduler?.set_paused(false);
+      } else if (this.state === "transition") {
+        this.set_state(wasInPlay ? "playing" : "paused");
+        if (!wasInPlay) this.scheduler?.set_paused(true);
+      }
+    } else {
+      this.isProgrammaticWrite = true;
+      try {
+        originalSetValue(value);
+      } finally {
+        this.isProgrammaticWrite = false;
+      }
+      this.sync_expected_one(control, index);
     }
   }
 
@@ -1175,7 +1233,7 @@ export class VideoPlayer implements VideoController {
     if (lastApplicable < this.recordCursor) return;
     const start = this.recordCursor;
     this.recordCursor = lastApplicable + 1;
-    if (!this.settings.preserve_pause_input) return;
+    if (!this.preservePauseInputFromCode()) return;
     const batch: unknown[] = this.snapshot_controls();
     let touched = false;
     for (let i = start; i <= lastApplicable; i += 1) {

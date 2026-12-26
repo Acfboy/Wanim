@@ -1408,6 +1408,16 @@ export class Scene {
    * pair used by video mode for cross-scene state). Returns `default_value`
    * when no host store is attached.
    */
+  /**
+   * Video mode: Python-side switch for whether paused user control edits are
+   * kept on resume (`self.preserve_pause_input = True` or class attribute
+   * `PRESERVE_PAUSE_INPUT = True`, or calling this method). Defaults to false
+   * (smoothly restore before playing again).
+   */
+  set_preserve_pause_input(value: unknown): void {
+    (this as unknown as { preserve_pause_input: boolean }).preserve_pause_input = Boolean(value);
+  }
+
   get_kv(key: unknown, default_value: unknown = null): unknown {
     if (this.kv_getter !== null) return this.kv_getter(key, default_value);
     return default_value;
