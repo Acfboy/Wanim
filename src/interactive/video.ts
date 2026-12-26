@@ -6,8 +6,9 @@
  *  - `timeline`: total logical duration (seconds) plus the start time and
  *    duration of every `play` (for a host's progress bar and play dots),
  *    `self.pause()` speaker-pause points, and subcaptions;
- *  - transport: `play()`, `pause()`, `seek(time)` (fast-forwards from a fresh
- *    scene to the start of the play containing `time`), plus playback state;
+ *  - transport: `play()`, `pause()`, `seek(time)` (fast-forwards earlier plays
+ *    and steps frames to `time` at frame precision — any timeline position,
+ *    not just play starts — plus play-state), and seamless resume on `play()`;
  *  - pause interaction: while paused (externally or via `self.pause()`), user
  *    control edits re-run reactions and redraw without advancing the timeline,
  *    and are recorded so seeking brings them back. On resume either keeps them
@@ -147,6 +148,13 @@ interface VideoPhase {
   run: () => unknown;
 }
 
+interface SeekPlan {
+  index: number;
+  offsetInPlay: number;
+  autoplay: boolean;
+  onReached: () => void;
+}
+
 interface PlayHookState {
   playStartTime: number;
   duration: number;
@@ -206,6 +214,7 @@ export class VideoScheduler implements RenderScheduler {
   last_frame_dt = 0;
   private _cancelled = false;
   private _paused = false;
+  private _fastForward = false;
   private pauseWaiters: Array<() => void> = [];
   private readonly interval: number;
   private readonly tolerance: number;
@@ -230,6 +239,12 @@ export class VideoScheduler implements RenderScheduler {
     return this._paused;
   }
 
+  /** During seek frame-stepping: next_frame() resolves immediately (microtask only). */
+  set_fast_forward(active: boolean): void {
+    this._fastForward = active;
+    if (!active) this.lastFrameAt = this.clock();
+  }
+
   set_paused(paused: boolean): void {
     if (this._paused === paused) return;
     this._paused = paused;
@@ -252,6 +267,7 @@ export class VideoScheduler implements RenderScheduler {
 
   async next_frame(): Promise<void> {
     if (this._cancelled) return;
+    if (this._fastForward) return;
     await this.wait_while_paused();
     if (this._cancelled || this.interval <= 0) return;
     for (;;) {
@@ -393,6 +409,8 @@ export class VideoPlayer implements VideoController {
   private nextPlayStartTime = 0;
   private playCounterForRun = 0;
   private seekTargetIndex = 0;
+  private seekingInTargetPlay = false;
+  private staticWaitOffset = 0;
   private userEditedSincePause = false;
   private baselineBeforePause: unknown[] = [];
 
@@ -483,8 +501,10 @@ export class VideoPlayer implements VideoController {
     }
 
     this.seeking = true;
+    this.seekingInTargetPlay = false;
     this.seekSwitchedToLive = false;
     this.seekTargetIndex = targetPlayIndex;
+    const targetOffset = Math.max(0, targetTime - (this.timeline.plays[targetPlayIndex]?.start ?? 0));
     this.recordCursor = 0;
     this.currentPhaseKind = "construct";
     this.activePauseId = null;
@@ -503,9 +523,13 @@ export class VideoPlayer implements VideoController {
         resolve();
       };
     });
-    const onTargetReached = (): void => settleReached();
-
-    const { scene, renderer } = this.create_scene_instance(true, onTargetReached, autoplay);
+    const plan: SeekPlan = {
+      index: targetPlayIndex,
+      offsetInPlay: targetOffset,
+      autoplay,
+      onReached: settleReached,
+    };
+    const { scene, renderer } = this.create_scene_instance(true, plan);
     this.scene = scene;
     this.renderer = renderer;
     renderer.set_skip_animations(true);
@@ -649,7 +673,7 @@ export class VideoPlayer implements VideoController {
     return this.interactiveHost;
   }
 
-  private create_scene_instance(forFastForward: boolean, onTargetReached?: () => void, autoplayAtTarget = false): { scene: Scene; renderer: CanvasSceneRenderer } {
+  private create_scene_instance(forFastForward: boolean, seekPlan?: SeekPlan): { scene: Scene; renderer: CanvasSceneRenderer } {
     apply_quality(this.opts.quality ?? "-qm");
     const sceneClass = this.sceneClass;
     const cameraClass = default_camera_class(sceneClass);
@@ -710,7 +734,7 @@ export class VideoPlayer implements VideoController {
       });
     };
     scene.video_pause_handler = () => this.handle_video_pause(scene);
-    scene.video_hooks = this.create_video_hooks(scene, renderer, onTargetReached, autoplayAtTarget);
+    scene.video_hooks = this.create_video_hooks(scene, renderer, seekPlan);
     this.opts.on_scene_ready?.(scene);
     return { scene, renderer };
   }
@@ -752,6 +776,7 @@ export class VideoPlayer implements VideoController {
     this.scene = null;
     this.scheduler = null;
     this.seeking = false;
+    this.seekingInTargetPlay = false;
     this.seekSwitchedToLive = false;
     this.wrappedControls = new WeakSet<object>();
     this.expectedValues = [];
@@ -835,7 +860,7 @@ export class VideoPlayer implements VideoController {
 
   // --- live / seek video hooks ---------------------------------------------
 
-  private create_video_hooks(scene: Scene, renderer: CanvasSceneRenderer, onTargetReached?: () => void, autoplayAtTarget = false): SceneVideoHooks {
+  private create_video_hooks(scene: Scene, renderer: CanvasSceneRenderer, seekPlan?: SeekPlan): SceneVideoHooks {
     return {
       before_play: async (s, duration, skipping) => {
         if (this.scene !== s || s.run_aborted()) throw new SeekSupersededError();
@@ -853,13 +878,13 @@ export class VideoPlayer implements VideoController {
         this.nextPlayStartTime += duration;
         this.timelineTime = this.playHook.playStartTime;
 
-        if (this.seeking) {
-          if (playIdx < this.seekTargetIndex && skipping) return;
-          if (playIdx === this.seekTargetIndex) {
-            // Switch this and every later play to live rendering and real-time
-            // scheduling on the SAME `construct` execution so Play continues
-            // seamlessly from this play's start.
-            this.seeking = false;
+        if (seekPlan && this.scene === s && this.seeking && !this.seekingInTargetPlay) {
+          if (playIdx < seekPlan.index && skipping) return;
+          if (playIdx === seekPlan.index) {
+            // Reached the target play. Switch animations off skip_animations so
+            // frames step normally, and keep drawing off while stepping to the
+            // requested offset. This same `construct` keeps running so Play can
+            // continue seamlessly from whatever frame we land on.
             this.seekSwitchedToLive = true;
             this.scheduler = new VideoScheduler(this.fps, {
               ...this.opts.frameSchedulerOptions,
@@ -867,18 +892,24 @@ export class VideoPlayer implements VideoController {
             });
             s.set_run_scheduler(this.scheduler);
             renderer.set_skip_animations(false);
-            renderer.drawFrames = true;
             this.ensure_controls_wired(s);
-            this.capture_expected_from_current(s);
-            this.apply_records_up_to(this.playHook.playStartTime, s);
-            this.baselineBeforePause = this.snapshot_controls();
-            this.userEditedSincePause = false;
-            this.run_reaction_pass(s);
-            this.render_frame(s, renderer);
-            const autoplayNow = autoplayAtTarget;
-            this.scheduler.set_paused(!autoplayNow);
-            this.set_state(autoplayNow ? "playing" : "paused");
-            onTargetReached?.();
+
+            const atStart = seekPlan.offsetInPlay <= 1e-4;
+            if (atStart) {
+              this.arriveAtTarget(s, renderer, seekPlan);
+            } else if (this.playHook.kind === "wait" && s.is_current_animation_frozen_frame()) {
+              // Static wait is handled by play_static_wait below with an offset.
+              this.seeking = false; // let play_static_wait take its non-skip path
+              this.seekingInTargetPlay = true;
+              this.staticWaitOffset = seekPlan.offsetInPlay;
+              renderer.drawFrames = false;
+              this.scheduler.set_fast_forward(true);
+            } else {
+              // Step play frames with the fast scheduler; on_play_frame detects arrival.
+              this.seekingInTargetPlay = true;
+              renderer.drawFrames = false;
+              this.scheduler.set_fast_forward(true);
+            }
           } else {
             throw new SeekSupersededError();
           }
@@ -887,7 +918,17 @@ export class VideoPlayer implements VideoController {
         }
       },
       on_play_frame: (s, t, duration) => {
-        if (this.scene !== s || this.seeking) return;
+        if (this.scene !== s) return;
+        if (this.seekingInTargetPlay && seekPlan) {
+          const clamped = Math.max(0, Math.min(duration, t));
+          this.timelineTime = this.playHook.playStartTime + clamped;
+          // Nearest logical frame to requested offset (within half a frame).
+          if (clamped + 0.5 / this.fps >= seekPlan.offsetInPlay || clamped >= duration - 1e-4) {
+            this.arriveAtTarget(s, renderer, seekPlan);
+          }
+          return;
+        }
+        if (this.seeking) return;
         const clamped = Math.max(0, Math.min(duration, t));
         this.timelineTime = this.playHook.playStartTime + clamped;
         this.advance_live_records();
@@ -895,6 +936,15 @@ export class VideoPlayer implements VideoController {
       },
       after_play: (s, interrupted) => {
         if (this.scene !== s) return;
+        // Safety net for offsets in the last half-frame of a dynamic play:
+        // if play_internal finished before on_play_frame triggered, land on
+        // the play's end state (also the next segment's position) cleanly.
+        if (this.seekingInTargetPlay && seekPlan && !interrupted) {
+          this.timelineTime = this.playHook.playStartTime + this.playHook.duration;
+          this.arriveAtTarget(s, renderer, seekPlan, { skipDraw: true, forcePaused: true });
+          this.render_frame(s, renderer);
+          return;
+        }
         this.playHook.activeAnimations = [];
         this.timelineTime = this.playHook.playStartTime + this.playHook.duration;
         if (!interrupted && !this.seeking) {
@@ -907,11 +957,32 @@ export class VideoPlayer implements VideoController {
           this.timelineTime = this.playHook.playStartTime + duration;
           return;
         }
-        this.timelineTime = this.playHook.playStartTime;
-        this.render_frame(s, renderer);
-        this.emit_time();
         const scheduler = this.scheduler;
-        let logical = 0;
+        const startOffset = Math.max(0, Math.min(duration, this.staticWaitOffset));
+        this.staticWaitOffset = 0;
+        if (startOffset > 0 && seekPlan) {
+          // Pausing mid-static-wait during a seek: settle and draw right at startOffset.
+          this.seekingInTargetPlay = false;
+          this.timelineTime = this.playHook.playStartTime + startOffset;
+          renderer.set_skip_animations(false);
+          renderer.drawFrames = true;
+          this.scheduler?.set_fast_forward(false);
+          this.capture_expected_from_current(s);
+          this.apply_records_up_to(this.timelineTime, s);
+          this.baselineBeforePause = this.snapshot_controls();
+          this.userEditedSincePause = false;
+          this.run_reaction_pass(s);
+          this.render_frame(s, renderer);
+          this.scheduler?.set_paused(!seekPlan.autoplay);
+          this.set_state(seekPlan.autoplay ? "playing" : "paused");
+          this.emit_time();
+          seekPlan.onReached();
+        } else {
+          this.timelineTime = this.playHook.playStartTime + startOffset;
+          this.render_frame(s, renderer);
+          this.emit_time();
+        }
+        let logical = startOffset;
         while (logical < duration && !scheduler?.cancelled && this.scene === s) {
           if (scheduler) {
             await scheduler.next_frame();
@@ -932,6 +1003,33 @@ export class VideoPlayer implements VideoController {
         }
       },
     };
+  }
+
+  private arriveAtTarget(
+    s: Scene,
+    renderer: CanvasSceneRenderer,
+    plan: SeekPlan,
+    options: { skipDraw?: boolean; forcePaused?: boolean } = {},
+  ): void {
+    this.seeking = false;
+    this.seekingInTargetPlay = false;
+    this.staticWaitOffset = 0;
+    this.playHook.activeAnimations = options.skipDraw ? [] : [...(s.animations ?? [])] as Animation[];
+    renderer.set_skip_animations(false);
+    renderer.drawFrames = true;
+    this.scheduler?.set_fast_forward(false);
+    this.ensure_controls_wired(s);
+    this.capture_expected_from_current(s);
+    this.apply_records_up_to(this.timelineTime, s);
+    this.baselineBeforePause = this.snapshot_controls();
+    this.userEditedSincePause = false;
+    this.run_reaction_pass(s);
+    if (!options.skipDraw) this.render_frame(s, renderer);
+    const autoplayNow = options.forcePaused ? false : plan.autoplay;
+    this.scheduler?.set_paused(!autoplayNow);
+    this.set_state(autoplayNow ? "playing" : "paused");
+    this.emit_time();
+    plan.onReached();
   }
 
   private async resumePlayback(): Promise<void> {
