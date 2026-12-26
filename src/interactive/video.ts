@@ -698,7 +698,7 @@ export class VideoPlayer implements VideoController {
       scene.attach_host(scene.interactive_host);
     }
     scene.message_sink = (key, value) => {
-      if (this.dryRunning || this.seeking || scene.run_aborted()) return;
+      if (this.dryRunning || scene.run_aborted()) return;
       this.opts.on_message?.({
         key,
         value,
@@ -1065,16 +1065,22 @@ export class VideoPlayer implements VideoController {
     const idx = controls.indexOf(control as never);
     const controlIndex = idx >= 0 ? idx : indexHint;
     if (controlIndex < 0) return;
-    this.inputSeq += 1;
-    this.userInputRecords.push({
-      seq: this.inputSeq,
-      timelineTime: this.timelineTime,
-      pauseId: this.activePauseId,
-      controlIndex,
-      value: clone_value(next),
-    });
-    this.userEditedSincePause = true;
-    this.opts.on_records_change?.(this.get_user_input_records());
+    // Only paused edits are replayable (task 2.1 / 5). Running modifications
+    // during blueprint playback re-run reactions immediately but are NOT
+    // recorded for later replay (task 2.4).
+    const isPausedState = this.state === "paused" || this.state === "speaker-pause";
+    if (isPausedState) {
+      this.inputSeq += 1;
+      this.userInputRecords.push({
+        seq: this.inputSeq,
+        timelineTime: this.timelineTime,
+        pauseId: this.activePauseId,
+        controlIndex,
+        value: clone_value(next),
+      });
+      this.userEditedSincePause = true;
+      this.opts.on_records_change?.(this.get_user_input_records());
+    }
     this.schedule_reaction_frame();
   }
 

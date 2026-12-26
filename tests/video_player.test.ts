@@ -231,7 +231,7 @@ describe("VideoPlayer", () => {
     await player.ready;
     const scene = (player as unknown as { scene: KeepEdits }).scene;
     expect(scene.readBack).toBe(null);
-    expect(messages.length).toBe(0); // dry-run and seek-prefix messages suppressed
+    expect(messages.length).toBe(0); // post_message sits after play 1, not reached yet; dry-run suppressed
     userSet(scene.slider as never, 7.5);
     await loop.pump(2);
     player.pause();
@@ -250,7 +250,7 @@ describe("VideoPlayer", () => {
     externalKv = 42;
     player.play();
     await loop.pumpUntil(() => player.state === "ended", 200);
-    expect(messages.some((m) => m.key === "stage")).toBe(true);
+    expect(messages.filter((m) => m.key === "stage").length).toBe(1);
     expect(scene2.readBack).toBe(42);
     player.destroy();
   });
