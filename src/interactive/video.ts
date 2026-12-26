@@ -211,6 +211,7 @@ export class VideoScheduler implements RenderScheduler {
   private readonly wait_for_frame: (cb: (time: number) => void) => void;
   private readonly clock: () => number;
   private lastFrameAt: number;
+  private lastTickAt: number;
 
   constructor(fps: number, options: FrameSchedulerOptions = {}) {
     const rate = fps > 0 ? fps : 30;
@@ -219,6 +220,7 @@ export class VideoScheduler implements RenderScheduler {
     this.wait_for_frame = options.wait_for_frame ?? default_wait_for_frame;
     this.clock = options.now ?? default_now;
     this.lastFrameAt = this.clock();
+    this.lastTickAt = this.lastFrameAt;
   }
 
   get cancelled(): boolean {
@@ -235,7 +237,9 @@ export class VideoScheduler implements RenderScheduler {
   }
 
   reanchor(): void {
-    this.lastFrameAt = this.clock();
+    const now = this.clock();
+    this.lastFrameAt = now;
+    this.lastTickAt = now;
     this.last_frame_dt = 0;
   }
 
@@ -277,7 +281,12 @@ export class VideoScheduler implements RenderScheduler {
       if (elapsed + this.tolerance >= this.interval) {
         if (elapsed > this.interval * 2) this.lastFrameAt = at;
         else this.lastFrameAt += this.interval;
-        this.last_frame_dt = Math.min(0.25, Math.max(0, elapsed / 1000));
+        // Report wall time since the previous *returned* frame, not since the
+        // last pacing-grid boundary: when rendering is slower than `fps` (say
+        // 50 ms per frame at 30 fps) `lastFrameAt` only advances one 33 ms tick,
+        // so `elapsed` double-counts the carry-over and inflates `dt` ~1.5-2x.
+        this.last_frame_dt = Math.min(0.25, Math.max(0, (at - this.lastTickAt) / 1000));
+        this.lastTickAt = at;
         return;
       }
     }
@@ -1000,8 +1009,11 @@ export class VideoPlayer implements VideoController {
           return;
         }
         if (ctx.mode === "live") {
-          const dt = this.consume_clock_dt(ctx);
-          this._timelineTime = Math.min(ctx.playStartTime + duration, this._timelineTime + dt);
+          this.consume_clock_dt(ctx);
+          // Track the rendered animation's own clock (`t`): the playhead and
+          // readout must match the picture on screen and must never race ahead
+          // and sit clamped at the segment end while later frames still draw.
+          this._timelineTime = ctx.playStartTime + clamped;
           this.advance_live_records();
           this.emit_time();
         }

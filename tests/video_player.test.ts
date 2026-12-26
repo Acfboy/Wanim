@@ -1,5 +1,5 @@
 import { describe, expect, test } from "vitest";
-import { VideoPlayer } from "../src/interactive/video.js";
+import { VideoPlayer, VideoScheduler } from "../src/interactive/video.js";
 import { InteractiveScene } from "../src/scene/interactive_scene.js";
 import { Scene } from "../src/scene/scene.js";
 import { Mobject } from "../src/mobject/mobject.js";
@@ -654,5 +654,89 @@ describe("VideoPlayer", () => {
     expect(() => s.pause(null)).toThrow();
     s.video = null;
     expect(() => s.pause(null)).toThrow();
+  });
+
+  test("VideoScheduler reports real inter-frame dt without carry-over double counting", async () => {
+    let nowMs = 0;
+    const rafQueue: Array<(t: number) => void> = [];
+    const scheduler = new VideoScheduler(30, {
+      now: () => nowMs,
+      wait_for_frame: (cb) => {
+        rafQueue.push(cb);
+      },
+    });
+    scheduler.reanchor();
+    // Background rAF driver ticking every 50 ms (slower than the 33.3 ms tick).
+    let driving = true;
+    const driver = (async () => {
+      while (driving) {
+        await new Promise((r) => setTimeout(r, 1));
+        nowMs += 50;
+        const batch = rafQueue.splice(0);
+        for (const cb of batch) cb(nowMs);
+      }
+    })();
+    // Each logical frame actually takes 50 ms of wall time (slower than 33.3 ms).
+    // Old code measured elapsed since the pacing boundary and double-counted
+    // the carry-over, inflating later frames to ~80+ ms.
+    const dts: number[] = [];
+    for (let i = 0; i < 12; i += 1) {
+      const p = scheduler.next_frame();
+      await p;
+      dts.push(scheduler.last_frame_dt);
+    }
+    driving = false;
+    await driver;
+    scheduler.cancel();
+    for (const dt of dts) expect(dt).toBeCloseTo(0.05, 2);
+  });
+
+  test("timeline clock tracks each rendered frame and never pins at a play end early", async () => {
+    // 50 ms per delivered frame while timeline fps is 30.
+    const loop = createManualFrameLoop(30);
+    class SlowFrames extends InteractiveScene {
+      circle = new Circle({ radius: 1 });
+      override blueprint(): void {
+        this.add(this.circle);
+      }
+      override async construct(): Promise<void> {
+        await this.play(new Create(this.circle), { run_time: 1.8 });
+        await this.wait(2.8);
+      }
+    }
+    const player = new VideoPlayer(SlowFrames, makeCanvas(), { ...loop.opts, autoplay: false });
+    await player.ready;
+    const seen: Array<{ t: number; playT: number }> = [];
+    let watch = false;
+    await player.seek(0, { autoplay: false });
+    const sceneObj = player.scene as unknown as {
+      video: { hooks: { on_play_frame: (s: unknown, t: number, d: number) => void } };
+    };
+    const origFrame = sceneObj.video.hooks.on_play_frame.bind(sceneObj.video.hooks);
+    sceneObj.video.hooks.on_play_frame = (s: unknown, t: number, d: number) => {
+      const r = origFrame(s, t, d);
+      if (watch) seen.push({ t, playT: player.currentTime });
+      return r;
+    };
+    watch = true;
+    player.play();
+    // Drive until timeline time passes into the wait (past 1.8s).
+    for (let i = 0; i < 200 && player.currentTime < 2.0; i += 1) {
+      await loop.pump(1, 50);
+    }
+    watch = false;
+    player.pause();
+    player.destroy();
+
+    // During the 1.8 s play, every recorded frame must advance currentTime with
+    // the animation's own t rather than pinning at 1.8 ahead of time.
+    const playFrames = seen.filter((x) => x.t <= 1.8);
+    expect(playFrames.length).toBeGreaterThan(40);
+    for (const f of playFrames) {
+      expect(Math.abs(f.playT - f.t)).toBeLessThan(1e-6);
+    }
+    // And it never sits still on 1.8 s while play frames remain.
+    const atEndEarly = playFrames.slice(0, -2).filter((f) => f.playT >= 1.8);
+    expect(atEndEarly).toHaveLength(0);
   });
 });
