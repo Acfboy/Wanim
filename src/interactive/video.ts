@@ -42,6 +42,8 @@ import { Scene, type SceneVideoHooks, type SceneVideoRuntime } from "../scene/sc
 import type { InteractiveScene } from "../scene/interactive_scene.js";
 import { NullInteractiveHost, type InteractiveHost } from "./host.js";
 import { DomInteractiveHost } from "./dom_host.js";
+import { describeSceneMobjects, mobjectScreenBox, type SceneMobjectInfo, type VideoControlInfo } from "./inspect.js";
+export type { SceneMobjectInfo, VideoControlInfo } from "./inspect.js";
 import {
   normalize_presentation_theme,
   prefers_dark_colour_scheme,
@@ -78,11 +80,21 @@ export interface PlayMarker {
   duration: number;
   kind: "play" | "wait";
   phaseKind: "blueprint" | "construct";
+  /** 1-based Python source line that invoked play/wait (when instrumented). */
+  line?: number;
+  /** Host-injected stable id for this animation point (from `self.__tagged(id)`). */
+  tag?: string;
+  /** Source snippet of the calling statement (when recorded by host hooks). */
+  snippet?: string;
 }
 
 export interface PauseMarker {
   pauseId: number;
   time: number;
+  /** 1-based Python source line of `self.pause()` (when instrumented). */
+  line?: number;
+  tag?: string;
+  snippet?: string;
 }
 
 export interface VideoSubcaption {
@@ -163,9 +175,19 @@ export interface VideoController {
   readonly state: VideoPlayerState;
   play(): void;
   pause(): void;
-  seek(time: number, opts?: { autoplay?: boolean }): Promise<void>;
+  seek(time: number, opts?: { autoplay?: boolean; stop_at_pause?: boolean }): Promise<void>;
   get_user_input_records(): UserInputRecord[];
   set_user_input_records(records: UserInputRecord[]): void;
+  /** Read-only snapshot of interactive controls currently on the scene. */
+  get_controls?(): VideoControlInfo[];
+  /**
+   * Simulate a user gesture setting a control's value (runs the real input
+   * pipeline: reaction pass, render, and paused-edit recording). Rejects if
+   * controls are currently locked (e.g. construct playing).
+   */
+  simulate_input?(input: { controlIndex: number; value: unknown }): Promise<unknown>;
+  /** Inspect visible mobjects on the current live scene. */
+  inspect_scene?(): SceneMobjectInfo[];
 }
 
 interface VideoPhase {
@@ -345,29 +367,54 @@ const CANCELLED_SCHEDULER: RenderScheduler = {
  * and live/seek runs use `recordPlay` so segment starts and durations share one
  * bookkeeping implementation.
  */
+/** Read the in-line source marker injected by py2js (`self.__wan_video_line__ = N`). */
+function read_source_line(scene: Scene): number | undefined {
+  const v = (scene as unknown as Record<string, unknown>).__wan_video_line__;
+  return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : undefined;
+}
+
+/** Consume a host tag set by `self.__tagged(tag)` so nested waits do not inherit it. */
+function take_video_tag(scene: Scene): { tag?: string } {
+  const anyScene = scene as unknown as Record<string, unknown>;
+  const tag = typeof anyScene.__wan_video_tag__ === "string" ? anyScene.__wan_video_tag__ : undefined;
+  if (tag !== undefined) anyScene.__wan_video_tag__ = undefined;
+  return tag !== undefined ? { tag } : {};
+}
+
 class TimelineAccumulator {
   readonly plays: PlayMarker[] = [];
   readonly pauses: PauseMarker[] = [];
   nextStart = 0;
   private pauseOrdinal = 0;
+  private lastLine: number | undefined = undefined;
 
-  recordPlay(duration: number, kind: "play" | "wait", phaseKind: "blueprint" | "construct"): PlayMarker {
+  recordPlay(duration: number, kind: "play" | "wait", phaseKind: "blueprint" | "construct", line?: number, extra?: { tag?: string }): PlayMarker {
+    const resolvedLine = line ?? this.lastLine;
+    if (line !== undefined) this.lastLine = line;
+    // A static wait hook may not be preceded by a fresh marker assignment
+    // after another statement, so only reuse explicit line within same play.
     const marker: PlayMarker = {
       index: this.plays.length,
       start: this.nextStart,
       duration,
       kind,
       phaseKind,
+      ...(resolvedLine !== undefined ? { line: resolvedLine } : {}),
+      ...(extra?.tag ? { tag: extra.tag } : {}),
     };
     this.plays.push(marker);
     this.nextStart += duration;
     return marker;
   }
 
-  nextPauseId(time: number, record: boolean): number {
+  nextPause(time: number, record: boolean, line?: number, extra?: { tag?: string }): number {
     this.pauseOrdinal += 1;
-    if (record) this.pauses.push({ pauseId: this.pauseOrdinal, time });
+    if (record) this.pauses.push({ pauseId: this.pauseOrdinal, time, ...(line !== undefined ? { line } : {}), ...(extra?.tag ? { tag: extra.tag } : {}) });
     return this.pauseOrdinal;
+  }
+
+  nextPauseId(time: number, record: boolean): number {
+    return this.nextPause(time, record, undefined);
   }
 }
 
@@ -547,7 +594,7 @@ async function runDryRunTimeline(
       const anims = (s.animations ?? []) as Animation[];
       const kind = all_wait_animations(anims) ? "wait" : "play";
       const pk = is_interactive_scene(s) ? s.phase_kind : "construct";
-      acc.recordPlay(duration, kind, pk);
+      acc.recordPlay(duration, kind, pk, read_source_line(s), take_video_tag(s));
       logicalTime = acc.nextStart;
     },
     on_play_frame: () => {},
@@ -561,7 +608,7 @@ async function runDryRunTimeline(
   scene.video = {
     hooks,
     on_speaker_pause: async () => {
-      acc.nextPauseId(logicalTime, true);
+      acc.nextPause(logicalTime, true, read_source_line(scene), take_video_tag(scene));
     },
     get_kv: options.get_kv
       ? (key, defaultValue) => options.get_kv!(key, defaultValue, { time: logicalTime, pauseId: null })
@@ -627,6 +674,9 @@ export class VideoPlayer implements VideoController {
   private programmaticDepth = 0;
   private gestureDepth = 0;
   private pendingValueOps: Promise<void> = Promise.resolve();
+  private stopAtPauseTarget: number | null = null;
+  private stopAtPauseReached: (() => void) | null = null;
+
   private opsVersion = 0;
 
   private userInputRecords: UserInputRecord[] = [];
@@ -701,11 +751,11 @@ export class VideoPlayer implements VideoController {
     this.emit_time();
   }
 
-  async seek(time: number, opts: { autoplay?: boolean } = {}): Promise<void> {
+  async seek(time: number, opts: { autoplay?: boolean; stop_at_pause?: boolean } = {}): Promise<void> {
     if (this.destroyed) return;
     if (!this.timelineReady) await this.ready.catch(() => undefined);
     if (this.destroyed) return;
-    return this.seekInternal(time, opts.autoplay ?? false);
+    return this.seekInternal(time, opts.autoplay ?? false, opts.stop_at_pause ?? false);
   }
 
   get currentTime(): number {
@@ -726,6 +776,80 @@ export class VideoPlayer implements VideoController {
 
   get_user_input_records(): UserInputRecord[] {
     return this.userInputRecords.map((r) => ({ ...r, value: clone_value(r.value) }));
+  }
+
+  get_controls(): VideoControlInfo[] {
+    const controls = this.control_list();
+    return controls.map((c, controlIndex) => {
+      const raw = c as unknown as Record<string, unknown>;
+      const vr = raw.value_range;
+      let value: unknown;
+      try {
+        value = clone_value(c.get_value());
+      } catch {
+        value = undefined;
+      }
+      const box = mobjectScreenBox(c as unknown as Mobject, this.run!.scene!).box;
+      return {
+        controlIndex,
+        type: (c as unknown as { constructor?: { name?: string } }).constructor?.name || "Control",
+        value,
+        valueRange: Array.isArray(vr) && vr.length >= 2 ? [Number(vr[0]), Number(vr[1])] : null,
+        enabled: this.controls_enabled,
+        bbox: box,
+      };
+    });
+  }
+
+  async simulate_input(input: { controlIndex: number; value: unknown }): Promise<unknown> {
+    const controls = this.control_list();
+    const idx = input.controlIndex;
+    if (!Number.isInteger(idx) || idx < 0 || idx >= controls.length) {
+      throw new Error(`Invalid controlIndex ${idx}; scene currently has ${controls.length} controls.`);
+    }
+    if (!this.controls_enabled) {
+      throw new Error(`Controls are currently locked (player state: ${this.state}, phase controls locked). Seek to a pause() or pause playback before simulating input.`);
+    }
+    const control = controls[idx]!;
+    const prev = control.get_value();
+    // Drive through the wrapped set_value path for code-like semantics? No:
+    // a user drag writes directly to original set_value via gestureDepth, or
+    // writes via set_value while paused. Here we emulate the gesture write and
+    // notify input listeners explicitly so reactions AND input recording run.
+    const raw = control as unknown as { set_value: (v: unknown) => unknown; notify_input?: (a: unknown, b: unknown) => void };
+    // Temporarily use gestureDepth so wrapped set_value treats it as a user gesture.
+    this.gestureDepth += 1;
+    try {
+      raw.set_value(input.value);
+    } finally {
+      this.gestureDepth -= 1;
+    }
+    const next = control.get_value();
+    const beforeRecords = this.userInputRecords.length;
+    if (typeof raw.notify_input === "function") {
+      raw.notify_input(prev, next);
+    }
+    // Fallback when listeners were not wired (or produced no record in a
+    // paused state): record explicitly through the same input pipeline.
+    if (this.userInputRecords.length === beforeRecords) {
+      this.handle_user_input(control, idx, prev, next);
+    }
+    // Run reactions + draw synchronously (do not wait on wall-clock rAF).
+    if (this.run && !this.destroyed) {
+      this.run_reaction_pass(this.run);
+      this.render_frame(this.run);
+    }
+    this.reactionFrameQueued = true; // suppress duplicate queued rAF reaction
+    this.wait_for_frame(() => { this.reactionFrameQueued = false; });
+    return next;
+  }
+
+  inspect_scene(): SceneMobjectInfo[] {
+    const scene = this.run?.scene;
+    if (!scene || this.destroyed) return [];
+    const controls = this.control_list(scene);
+    const camera = (scene as unknown as { camera?: { pixel_width?: number; pixel_height?: number } }).camera;
+    return describeSceneMobjects(scene, controls, camera?.pixel_width, camera?.pixel_height);
   }
 
   set_user_input_records(records: UserInputRecord[]): void {
@@ -877,8 +1001,9 @@ export class VideoPlayer implements VideoController {
     }
   }
 
-  private async seekInternal(time: number, autoplay: boolean): Promise<void> {
+  private async seekInternal(time: number, autoplay: boolean, stopAtPause = false): Promise<void> {
     this.dispose_run();
+    this.stopAtPauseTarget = stopAtPause ? time : null;
 
     const duration = this.timeline.duration;
     const targetTime = Math.max(0, Math.min(duration, Number.isFinite(time) ? time : 0));
@@ -897,7 +1022,7 @@ export class VideoPlayer implements VideoController {
       };
     });
     const plan: SeekPlan = { index: targetPlayIndex, offsetInPlay, autoplay, onReached: settleReached };
-
+    this.stopAtPauseReached = settleReached;
     this._timelineTime = 0;
     this.recordCursor = 0;
     this.set_state("seeking");
@@ -997,7 +1122,7 @@ export class VideoPlayer implements VideoController {
         ctx.playCounter += 1;
         const anims = (s.animations ?? []) as Animation[];
         const kind = all_wait_animations(anims) ? "wait" : "play";
-        const rec = ctx.acc.recordPlay(duration, kind, ctx.phaseKind);
+        const rec = ctx.acc.recordPlay(duration, kind, ctx.phaseKind, read_source_line(s), take_video_tag(s));
         ctx.playStartTime = rec.start;
         ctx.playDuration = duration;
         this.check_divergence(ctx, playIdx, rec.start, duration);
@@ -1110,6 +1235,7 @@ export class VideoPlayer implements VideoController {
       },
       play_static_wait: async (s, duration) => {
         if (this.run !== ctx || ctx.scene.run_aborted()) return;
+    
         if (ctx.mode === "fast-forward") {
           this._timelineTime = ctx.playStartTime + duration;
           return;
@@ -1305,8 +1431,12 @@ export class VideoPlayer implements VideoController {
   private async handle_speaker_pause(ctx: RunContext): Promise<void> {
     // Advance code-order ordinal on EVERY call (including seek prefix and
     // cancelled unwinds) so live pauseIds always match timeline.pauses ordinals.
-    const pauseId = ctx.acc.nextPauseId(this._timelineTime, false);
-    if (this.run !== ctx || this.destroyed || ctx.scene.run_aborted()) return;
+    const pauseLine = read_source_line(ctx.scene);
+    const tagInfo = take_video_tag(ctx.scene);
+    const pauseId = ctx.acc.nextPause(this._timelineTime, false, pauseLine, tagInfo);
+    const tlPause = this.timeline.pauses.find((p) => p.pauseId === pauseId);
+    if (tlPause && tlPause.line === undefined && pauseLine !== undefined) tlPause.line = pauseLine;
+    if (tlPause && tlPause.tag === undefined && tagInfo.tag) tlPause.tag = tagInfo.tag;
     if (this.run !== ctx || this.destroyed || ctx.scene.run_aborted()) return;
     if (this.opts.export_mode) {
       ctx.activeSpeakerPauseId = pauseId;
@@ -1315,6 +1445,21 @@ export class VideoPlayer implements VideoController {
       await this.opts.on_export_speaker_pause?.({ pauseId, time: this._timelineTime });
       ctx.activeSpeakerPauseId = null;
       return;
+    }
+    if (this.stopAtPauseTarget !== null && this._timelineTime <= this.stopAtPauseTarget + 0.05) {
+      // Switch context into live mode so the normal speaker-pause branch below
+      // suspends playback until user play(). Do not create a new scheduler here
+      // — `self.pause()` blocks construct on this promise, so later plays never
+      // start until it resolves.
+      this.stopAtPauseTarget = null;
+      ctx.mode = "live";
+      ctx.scheduler?.set_fast_forward(false);
+      ctx.renderer.set_skip_animations(false);
+      ctx.renderer.drawFrames = true;
+      if (this.stopAtPauseReached) {
+        this.stopAtPauseReached();
+        this.stopAtPauseReached = null;
+      }
     }
     if (ctx.mode !== "live") return;
     ctx.activeSpeakerPauseId = pauseId;

@@ -778,4 +778,81 @@ describe("VideoPlayer", () => {
     expect(player.get_user_input_records()).toEqual([]);
     player.destroy();
   });
+
+  test("inspect_scene, get_controls and simulate_input drive reactions and record paused edits", async () => {
+    const loop = createManualFrameLoop(30);
+    class ReactionDemo extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 10], init_value: 1 });
+      dot = new Circle({ radius: 0.2 });
+      override blueprint(): void {
+        this.add(this.dot, this.slider);
+        (this as unknown as { add_reaction: (fn: () => void) => void }).add_reaction(() => {
+          this.dot.move_to([Number(this.slider.get_value()) - 5, 0, 0]);
+        });
+      }
+    }
+    class PauseDemo extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 10], init_value: 1 });
+      dot = new Circle({ radius: 0.2 });
+      override blueprint(): void {
+        this.add(this.dot, this.slider);
+        (this as unknown as { add_reaction: (fn: () => void) => void }).add_reaction(() => {
+          this.dot.move_to([Number(this.slider.get_value()) - 5, 0, 0]);
+        });
+      }
+      override async construct(): Promise<void> {
+        await this.wait(0.5);
+        await this.pause();
+        await this.wait(1);
+      }
+    }
+    const player = new VideoPlayer(PauseDemo, makeCanvas(), {
+      ...loop.opts,
+      autoplay: false,
+    });
+    const tl = await player.ready;
+    void tl;
+    await player.seek(0, { autoplay: false });
+    player.play();
+    await loop.pumpUntil(() => player.state === "speaker-pause", 200);
+    expect(player.state).toBe("speaker-pause");
+    const controls = player.get_controls();
+    expect(controls).toHaveLength(1);
+    expect(controls[0]!.value).toBe(1);
+    expect(controls[0]!.valueRange).toEqual([0, 10]);
+    expect(controls[0]!.enabled).toBe(true);
+
+    await player.simulate_input({ controlIndex: 0, value: 7 });
+    expect(player.get_controls()[0]!.value).toBe(7);
+    expect(player.get_user_input_records()).toHaveLength(1);
+    expect(player.get_user_input_records()[0]!.value).toBe(7);
+
+    const mobs = player.inspect_scene();
+    expect(mobs.some((m) => m.isControl && m.controlIndex === 0)).toBe(true);
+    expect(mobs.some((m) => m.bbox !== null)).toBe(true);
+    player.destroy();
+  });
+});
+
+describe("stop_at_pause", () => {
+  test("seek with stop_at_pause lands in speaker-pause even before first play", async () => {
+    const loop = createManualFrameLoop(30);
+    class PDemo extends InteractiveScene {
+      override async construct(): Promise<void> {
+        await this.pause();
+        await this.wait(0.8);
+        await this.play(new Create(new Circle()), { run_time: 0.5 });
+      }
+    }
+    const player = new VideoPlayer(PDemo, makeCanvas(), { ...loop.opts, autoplay: false });
+    await player.ready;
+    const seekP = player.seek(0, { autoplay: true, stop_at_pause: true } as never);
+    for (let i = 0; i < 20 && player.state !== "speaker-pause"; i += 1) await loop.pump(1, 33);
+    await seekP;
+    expect(player.state).toBe("speaker-pause");
+    player.play();
+    for (let i = 0; i < 60 && player.state !== "ended"; i += 1) await loop.pump(1, 33);
+    expect(player.state).toBe("ended");
+    player.destroy();
+  });
 });
