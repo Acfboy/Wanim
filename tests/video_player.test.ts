@@ -739,4 +739,43 @@ describe("VideoPlayer", () => {
     const atEndEarly = playFrames.slice(0, -2).filter((f) => f.playT >= 1.8);
     expect(atEndEarly).toHaveLength(0);
   });
+
+  test("export_mode ignores recorded inputs, steps deterministically and holds speaker pauses without blocking", async () => {
+    const loop = createManualFrameLoop(30);
+    let pausedAt: Array<{ pauseId: number; time: number }> = [];
+    class ExportDemo extends InteractiveScene {
+      slider = new Slider({ start: [-3, -2, 0], end: [3, -2, 0], value_range: [0, 10], init_value: 1 });
+      circle = new Circle({ radius: 1 });
+      override blueprint(): void {
+        this.add(this.circle, this.slider);
+      }
+      override async construct(): Promise<void> {
+        await this.play(new Create(this.circle, { run_time: 1 }));
+        await this.pause();
+        await this.play(new Create(new Square(), { run_time: 1 }));
+      }
+    }
+    const player = new VideoPlayer(ExportDemo, makeCanvas(), {
+      ...loop.opts,
+      export_mode: true,
+      fps: 30,
+      initial_records: [{ seq: 1, timelineTime: 0, pauseId: null, controlIndex: 0, value: 9 }],
+      autoplay: false,
+      on_export_speaker_pause: (info) => {
+        pausedAt.push(info);
+      },
+    });
+    const tl = await player.ready;
+    await player.seek(0, { autoplay: true });
+    // Pump until ended; no speaker-pause state should ever block export.
+    for (let i = 0; i < 200 && player.state !== "ended"; i += 1) {
+      await loop.pump(1, 1000); // wall-clock jump must NOT advance logical time
+    }
+    expect(player.state).toBe("ended");
+    expect(pausedAt).toHaveLength(1);
+    expect(pausedAt[0]!.time).toBeCloseTo(1, 2);
+    expect(player.currentTime).toBeCloseTo(tl.duration, 4);
+    expect(player.get_user_input_records()).toEqual([]);
+    player.destroy();
+  });
 });

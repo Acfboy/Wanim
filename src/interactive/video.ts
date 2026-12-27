@@ -128,6 +128,18 @@ export interface VideoPlayerOptions {
   background?: string;
   theme?: PresentationThemePreference;
   autoplay?: boolean;
+  /**
+   * Offline video-export mode: no DOM interactive host is created (so no
+   * overlay buttons or text editors appear in the canvas), `initial_records`
+   * default to empty so only code-driven values run, and the scheduler steps
+   * deterministically by `1 / fps` per frame without waiting on wall time.
+   * Speaker pauses (`self.pause()`) never block: they notify
+   * `on_export_speaker_pause` instead and return immediately so the host can
+   * hold the frame for its desired duration (e.g. 1 second).
+   */
+  export_mode?: boolean;
+  /** Called in `export_mode` whenever `self.pause()` is reached (awaited before continuing). */
+  on_export_speaker_pause?: (info: { pauseId: number; time: number }) => void | Promise<void>;
   /** Precomputed timeline (e.g. from `VideoPlayer.probeTimeline`) to skip dry-run. */
   initial_timeline?: VideoTimeline;
   initial_records?: UserInputRecord[];
@@ -205,6 +217,7 @@ export class VideoScheduler implements RenderScheduler {
   private _cancelled = false;
   private _paused = false;
   private _fastForward = false;
+  private _deterministic = false;
   private pauseWaiters: Array<() => void> = [];
   private readonly interval: number;
   private readonly tolerance: number;
@@ -236,6 +249,11 @@ export class VideoScheduler implements RenderScheduler {
     if (!active) this.reanchor();
   }
 
+  /** Deterministic stepping for offline export: each `next_frame` advances 1/fps. */
+  set_deterministic(active: boolean): void {
+    this._deterministic = active;
+  }
+
   reanchor(): void {
     const now = this.clock();
     this.lastFrameAt = now;
@@ -265,9 +283,21 @@ export class VideoScheduler implements RenderScheduler {
 
   async next_frame(): Promise<void> {
     if (this._cancelled) return;
-    if (this._fastForward) return;
+    if (this._fastForward) {
+      this.last_frame_dt = 0;
+      return;
+    }
     await this.wait_while_paused();
     if (this._cancelled || this.interval <= 0) return;
+    if (this._deterministic) {
+      // Let the host drive frame boundaries via `wait_for_frame`, advancing
+      // logical time by exactly `1 / fps` per scheduler tick regardless of
+      // how long encoding or canvas readback took in wall time.
+      this.last_frame_dt = this.interval / 1000;
+      await new Promise<void>((resolve) => this.wait_for_frame(() => resolve()));
+      if (this._cancelled) return;
+      return;
+    }
     for (;;) {
       if (this._cancelled) return;
       await new Promise<void>((resolve) => this.wait_for_frame(() => resolve()));
@@ -627,7 +657,9 @@ export class VideoPlayer implements VideoController {
     this.fps = options.fps ?? options.frameSchedulerOptions?.fps ?? (config.frame_rate as number) ?? 30;
     this.clock = options.now ?? default_now;
     this.wait_for_frame = options.frameSchedulerOptions?.wait_for_frame ?? default_wait_for_frame;
-    this.userInputRecords = (options.initial_records ?? []).map((r) => ({ ...r, value: clone_value(r.value) }));
+    // Export renders purely from code by default (never replay recorded edits).
+    const initialRecords = options.export_mode ? [] : (options.initial_records ?? []);
+    this.userInputRecords = initialRecords.map((r) => ({ ...r, value: clone_value(r.value) }));
     this.userInputRecords.sort((a, b) => a.seq - b.seq);
     this.inputSeq = this.userInputRecords.reduce((max, r) => Math.max(max, r.seq), 0);
     // Start initialization on a microtask so no user callback can fire before
@@ -735,6 +767,10 @@ export class VideoPlayer implements VideoController {
   }
 
   private ensure_host(): InteractiveHost {
+    if (this.opts.export_mode) {
+      // Never attach DOM buttons / inline text editors during offline export.
+      return new NullInteractiveHost();
+    }
     if (this.interactiveHost !== null) return this.interactiveHost;
     if (this.opts.host) {
       this.interactiveHost = this.opts.host;
@@ -792,10 +828,14 @@ export class VideoPlayer implements VideoController {
     const rc = new RunContext(scene, renderer, abortController);
     rc.mode = initialMode;
 
-    if (is_interactive_scene(scene)) {
+    if (is_interactive_scene(scene) && !this.opts.export_mode) {
       scene.interactive_host = this.ensure_host();
       scene.interaction_gate = () => this.controls_enabled;
       scene.attach_host(scene.interactive_host);
+    }
+    if (this.opts.export_mode) {
+      const scheduler = rc.makeScheduler(this.fps, { ...this.opts.frameSchedulerOptions, now: this.clock });
+      scheduler.set_deterministic(true);
     }
     const runtime: SceneVideoRuntime = {
       hooks: this.create_video_hooks(rc, seekPlan),
@@ -867,7 +907,7 @@ export class VideoPlayer implements VideoController {
     // Start under sync skip_animations (fast microtask stepping over prior plays).
     ctx.renderer.set_skip_animations(true);
     ctx.renderer.drawFrames = false;
-    ctx.scene.set_run_scheduler(null);
+    ctx.scene.set_run_scheduler(this.opts.export_mode ? ctx.scheduler : null);
 
     const runPhases = (async () => {
       try {
@@ -953,7 +993,6 @@ export class VideoPlayer implements VideoController {
         }
         if (this.pendingValueOps) await this.pendingValueOps;
         if (this.run !== ctx || s.run_aborted()) return;
-
         const playIdx = ctx.playCounter;
         ctx.playCounter += 1;
         const anims = (s.animations ?? []) as Animation[];
@@ -962,6 +1001,37 @@ export class VideoPlayer implements VideoController {
         ctx.playStartTime = rec.start;
         ctx.playDuration = duration;
         this.check_divergence(ctx, playIdx, rec.start, duration);
+
+        if (this.opts.export_mode) {
+          // Deterministic export from the beginning: turn off skipping on the
+          // very first play (or target play) and keep the pre-installed
+          // deterministic scheduler stepping by 1/fps per frame.
+          ctx.mode = "live";
+          ctx.switchedToLive = true;
+          ctx.scheduler?.set_deterministic(true);
+          ctx.scene.set_run_scheduler(ctx.scheduler);
+          ctx.renderer.set_skip_animations(false);
+          ctx.renderer.drawFrames = true;
+          const plan = seekPlan ?? {
+            index: playIdx,
+            offsetInPlay: 0,
+            autoplay: true,
+            onReached: () => {},
+          };
+          this._timelineTime = ctx.playStartTime + plan.offsetInPlay;
+          if (plan.offsetInPlay <= 1e-4) {
+            this.arrive_at_target(ctx, plan);
+          } else if (s.is_current_animation_frozen_frame()) {
+            ctx.mode = "stepping";
+            ctx.staticWaitOffset = plan.offsetInPlay;
+            ctx.renderer.drawFrames = false;
+          } else {
+            ctx.mode = "stepping";
+            ctx.renderer.drawFrames = false;
+            ctx.scheduler?.set_fast_forward(true);
+          }
+          return;
+        }
 
         if (ctx.mode === "fast-forward" && seekPlan) {
           if (playIdx < seekPlan.index && skipping) {
@@ -1236,7 +1306,17 @@ export class VideoPlayer implements VideoController {
     // Advance code-order ordinal on EVERY call (including seek prefix and
     // cancelled unwinds) so live pauseIds always match timeline.pauses ordinals.
     const pauseId = ctx.acc.nextPauseId(this._timelineTime, false);
-    if (this.run !== ctx || ctx.mode !== "live" || this.destroyed || ctx.scene.run_aborted()) return;
+    if (this.run !== ctx || this.destroyed || ctx.scene.run_aborted()) return;
+    if (this.run !== ctx || this.destroyed || ctx.scene.run_aborted()) return;
+    if (this.opts.export_mode) {
+      ctx.activeSpeakerPauseId = pauseId;
+      this.render_frame(ctx);
+      this.emit_time();
+      await this.opts.on_export_speaker_pause?.({ pauseId, time: this._timelineTime });
+      ctx.activeSpeakerPauseId = null;
+      return;
+    }
+    if (ctx.mode !== "live") return;
     ctx.activeSpeakerPauseId = pauseId;
     ctx.scheduler?.set_paused(true);
     ctx.baselineBeforePause = this.snapshot_controls();
